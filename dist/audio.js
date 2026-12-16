@@ -48,6 +48,7 @@ const arrangement = [
 const songLength=arrangement.at(-1).end;
 let context,source,audio,position=0,started=0,frame,playing=false,peak=0,peaks=[];
 let duration=8,offset=8,capturing=false,manualStart=0;
+let playChannels=null,playRate=hz; // set for a local file; null for the synthesized demo
 function timecode(t){
  const whole=Math.floor(t);
  return String(Math.floor(whole/60)).padStart(2,'0')+':'+String(whole%60).padStart(2,'0');
@@ -61,6 +62,7 @@ function buildAudio(ids,range,variant){
  offset=nextOffset;
  duration=nextDuration;
  audio=new Float32Array(hz*duration);
+ playChannels=null;playRate=hz;
  peak=0;
  for(let i=0;i<audio.length;i++){
   const index=i+offset*hz;
@@ -82,6 +84,26 @@ function buildAudio(ids,range,variant){
   let max=0;
   for(let j=i;j<i+240;j++)max=Math.max(max,Math.abs(audio[j]));
   peaks.push(max);
+ }
+ if(resume)play();
+ else draw();
+}
+// Plays [start, end) seconds of a decoded file at its own sample rate. Peaks are kept at 100 per second.
+function loadPlayback(channels,rate,start,end){
+ const resume=playing;
+ pause();
+ const first=Math.round(start*rate),last=Math.min(channels[0].length,Math.round(end*rate));
+ if(start!==offset||(last-first)/rate!==duration)position=0;
+ offset=start;
+ duration=(last-first)/rate;
+ playChannels=channels.map(ch=>ch.subarray(first,last));
+ playRate=rate;
+ const step=Math.max(1,Math.round(rate/100)),n=last-first;
+ peak=0;peaks=[];
+ for(let i=0;i<n;i+=step){
+  let max=0;
+  for(const ch of playChannels)for(let j=i;j<Math.min(i+step,n);j++)max=Math.max(max,Math.abs(ch[j]));
+  peaks.push(max);peak=Math.max(peak,max);
  }
  if(resume)play();
  else draw();
@@ -141,8 +163,9 @@ function play(){
  context??=new (window.AudioContext||window.webkitAudioContext)();
  context.resume();
  source=context.createBufferSource();
- const buffer=context.createBuffer(1,audio.length,hz);
- buffer.copyToChannel(audio,0);
+ const chans=playChannels||[audio],rate=playChannels?playRate:hz;
+ const buffer=context.createBuffer(chans.length,chans[0].length,rate);
+ chans.forEach((ch,i)=>buffer.copyToChannel(ch,i));
  source.buffer=buffer;source.loop=configuration.cycle&&!capturing;
  source.connect(context.destination);
  started=context.currentTime-position;

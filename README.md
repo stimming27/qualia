@@ -28,12 +28,22 @@ Use Ctrl+C to stop the server. The prototype uses browser APIs and five local so
 2. Select **Chorus** on the yellow ruler and choose **Listen**. One cycle takes eight seconds. Try **Reassess** if a take is already selected.
 3. Accept an item, mark it done and ask the coach about another one. Change the range and confirm the previous take stays visible until the next capture.
 4. Switch to Lyrics Coach, select “pretend,” request alternatives and undo a replacement.
+5. Back in Mixing Coach, choose **Local WAV** and pick a WAV bounce. Set a range in seconds and choose **Listen**. The analysis shows sample peak and RMS per channel. Load a revised bounce of the same song and choose **Reassess** to compare the same range.
+
+## Tests
+
+```sh
+node --test tests/*.test.cjs          # measurement and WAV reader
+node tools/make-fixtures.cjs          # generated WAV files for browser checks
+node tests/browser-check.mjs          # needs Playwright and Chrome, and the server above
+```
 
 ## What's in the box
 
 | Path | Purpose |
 | --- | --- |
 | `dist/` | Editable HTML, CSS and JavaScript. This is the source directory. |
+| `tests/`, `tools/` | Measurement tests, browser checks and the fixture generator. |
 | `CLAUDE.md` | Project guidance, commands and code map for Claude Code. |
 | `docs/PRODUCT.md` | Current UX decisions, production direction and known limits. |
 | `docs/FIRST_TASK.md` | Proposed first engineering ticket, test cases and follow-on Audio Unit work. |

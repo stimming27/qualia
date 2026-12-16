@@ -208,3 +208,26 @@ header{display:flex;flex-wrap:wrap}
  #settings .modes button{font-size:13px;gap:3px}
  #settings .modes svg{width:14px}
 }
+
+/* Local WAV source */
+.sourceChoice{gap:7px}
+.sourceChoice button{flex:1;padding:9px 6px}
+.localFile{display:grid;gap:3px}
+.localFile strong{overflow-wrap:anywhere;color:#e6fff4}
+.localFile small{color:#a9c9bf}
+.filePick input{font-size:14px;padding:9px}
+.checkline{display:flex;align-items:center;gap:9px;font-size:14px}
+.checkline input{width:auto;margin:0}
+.rangeInputs{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.rangeInputs label{margin-top:8px}
+.measures{width:100%;border-collapse:collapse;margin:12px 0 18px;font-size:14px;font-variant-numeric:tabular-nums}
+.measures caption{caption-side:bottom;text-align:left;font-size:12px;color:var(--gray);padding-top:7px}
+.measures th,.measures td{padding:7px 8px;border-bottom:1px solid #2c3336;text-align:right;white-space:nowrap}
+.measures th:first-child{text-align:left}
+.measures thead th{font-size:12px;font-weight:600;color:#a7b1b4;text-transform:uppercase;letter-spacing:.6px}
+#listen:disabled{opacity:.45;cursor:not-allowed}
+@media(max-width:905px){
+.measures{display:block;overflow-x:auto;font-size:13px}
+.measures th,.measures td{padding:6px 5px}
+.measures thead th{white-space:normal;letter-spacing:.2px}
+}

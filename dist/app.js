@@ -32,7 +32,7 @@ function notify(text){$('toast').textContent=text;$('toast').hidden=false;clearT
 function options(list,current){return list.map(v=>'<option '+(v===current?'selected':'')+'>'+esc(v)+'</option>').join('')}
 function field(title,key,list,value){return '<label>'+title+'<select id="'+key+'" onchange="changeField(this)">'+options(list,value)+'</select></label>'}
 function trackIDs(c=configuration){return [tracks.map((_,i)=>i),[c.solo],c.ids,stems[c.stem]][c.mode]}
-function label(c=configuration){return ['Full Mix',tracks[c.solo],c.ids.map(i=>tracks[i]).join(' + '),c.stem][c.mode]}
+function label(c=configuration){if(c.source==='local')return c.sourceName||'Local WAV';return ['Full Mix',tracks[c.solo],c.ids.map(i=>tracks[i]).join(' + '),c.stem][c.mode]}
 function variant(b){
  configuration.b=b;
  buildAudio(trackIDs(),configuration,b?coach:null);updateAB();
@@ -74,6 +74,8 @@ function historyPanel(){
 }
 function removeNote(i){state.notes.splice(i,1);persist();$('modal').close();if(coach!=='Lyrics')renderWork();historyPanel()}
 state.style??='';
+state.sources??={};
+state.local??={sourceId:null,start:0,end:0,cycle:true,asRevision:true};
 state.rangeNames??={};
 state.timeline??={start:8,end:16,cycle:true};
 const initialSettings=structuredClone(configuration);
@@ -111,6 +113,7 @@ function switchCoach(next,record=null){
  current.status??={};
  selected=current.selected??0;
  configuration=structuredClone(record?.c||state.views[coach]||current.c);
+ if(record?.c.source==='local'&&state.sources[record.c.sourceId])state.local.sourceId=record.c.sourceId;
  state.last[coach]=current.date;
  state.views[coach]=configuration;
  syncRange();
@@ -119,6 +122,7 @@ function switchCoach(next,record=null){
 }
 function renderSettings(){
  $('settings').scrollTop=0;
+ updateFootnote();
  const c=configuration;
  if(coach==='Lyrics'){
   $('settings').innerHTML='<h2>'+icon('edit')+'Writing settings</h2>'+
@@ -128,15 +132,26 @@ function renderSettings(){
   return
  }
  const icons=['wave','single','multi','stem'];
- let html='<h2>'+icon('wave')+(coach==='Creative'?'Demo settings':'Capture settings')+'</h2><div class="eyebrow">Source</div>';
+ let html='<h2>'+icon('wave')+(coach==='Creative'?'Demo settings':'Capture settings')+'</h2>';
+ if(coach==='Mixing')html+=sourceChoice();
+ if(localMode()){
+  $('settings').innerHTML=html+localSettings();
+  if(localReady()){useLocalAudio();setupWave()}
+  updateAB();
+  return
+ }
+ html+='<div class="eyebrow">Source</div>';
  html+='<div class="modes">'+modes.map((m,i)=>'<button class="'+(c.mode===i?'on':'')+'" aria-pressed="'+(c.mode===i)+'" onclick="selectMode('+i+')">'+icon(icons[i])+m+'</button>').join('')+'</div>';
  if(c.mode===2)html+='<div class="chips">'+tracks.map((name,i)=>button(name,'toggleTrack('+i+')',c.ids.includes(i)?'on':'')).join('')+'</div>';
  html+='<div class="fields">'+(c.mode===1?field('Instrument','solo',tracks,tracks[c.solo]):c.mode===3?field('Stem','stem',Object.keys(stems),c.stem):'')+'</div>';
  html+=styleField()+timelineUI();
- html+='<div class="wave"><div class="between"><span class="row"><i class="dot"></i><span id="sourceName">'+esc(label())+'</span></span><span id="clock"></span></div><canvas id="wave" role="slider" tabindex="0" aria-label="Seek demo audio" aria-valuemin="0" aria-valuemax="24"></canvas><div class="between"><div class="row"><button id="play" onclick="playing?pause():play()" aria-label="Play"></button></div><div class="row"><span class="meter"></span><small id="peak"></small></div></div></div>';
+ html+=waveBlock();
  html+='<div id="ab" class="row"><button onclick="variant(false)">A · Original</button><button onclick="variant(true)">B · Preview</button></div><p class="note" id="help"></p><button class="primary" id="listen" onclick="analyze()"></button>';
  $('settings').innerHTML=html;
  buildAudio(trackIDs(),c,c.b?coach:null);setupWave();bindRuler();updateAB();
+}
+function waveBlock(){
+ return '<div class="wave"><div class="between"><span class="row"><i class="dot"></i><span id="sourceName">'+esc(label())+'</span></span><span id="clock"></span></div><canvas id="wave" role="slider" tabindex="0" aria-label="Seek '+(localMode()?'local':'demo')+' audio" aria-valuemin="0" aria-valuemax="24"></canvas><div class="between"><div class="row"><button id="play" onclick="playing?pause():play()" aria-label="Play"></button></div><div class="row"><span class="meter"></span><small id="peak"></small></div></div></div>'
 }
 function changeField(el){
  if(coach==='Lyrics'){state.preference[el.id]=el.value;persist();return}
@@ -162,13 +177,15 @@ function restoreDraft(i){
  $('modal').close();previousDraft=state.lyrics;state.lyrics=state.history[i].lyrics;selection=null;alternatives=[];
  switchCoach('Lyrics',state.history[i]);if(mobile())jump('work')
 }
-function findings(){return suggestions(current.c)}
+function findings(){return current.c.source==='local'?localFindings():suggestions(current.c)}
 function renderWork(){
  $('work').scrollTop=0;
  $('work').classList.toggle('writing',coach==='Lyrics');
  if(coach==='Lyrics'){renderEditor();return}
  const entries=state.history.filter(h=>h.coach===coach);
  const revisionList=entries.map((h,i)=>'<option value="'+h.date+'" '+(h===current?'selected':'')+'>Take '+(entries.length-i)+' · '+esc(label(h.c))+' · '+esc(h.c.section)+'</option>').join('');
+ if(selected>=findings().length)selected=0;
+ const local=current.c.source==='local';
  const list=findings(),done=list.filter((_,i)=>current.status[i]==='Done').length,ignored=list.filter((_,i)=>current.status[i]==='Ignored').length;
  const total=list.length-ignored;
  const prior=state.history.find(h=>h.date===current.ref);
@@ -177,7 +194,8 @@ function renderWork(){
  let meta=label(current.c)+' · '+place+' · '+(current.c.b?'B':'A');
  if(current.peak)meta+=' · '+(20*Math.log10(current.peak)).toFixed(1)+' dBFS';
  if(prior?.peak)meta+=' · '+(20*Math.log10(current.peak/prior.peak)).toFixed(1)+' dB change';
- $('work').innerHTML='<div class="between"><h2>'+(coach==='Creative'?'Creative ideas':'Analysis')+'</h2>'+(entries.length?'<select id="revision" aria-label="Analysis history" onchange="review(this.value)">'+revisionList+'</select>':'<small>Sample take</small>')+'</div><div class="meta">'+esc(meta)+'</div>'+takeStyle()+'<div class="between"><h3>Recommendations</h3><small>'+done+' of '+total+' done'+(ignored?' · '+ignored+' ignored':'')+'</small></div><div class="progress"><div style="width:'+(total?done/total*100:0)+'%"></div></div>'+list.map(renderItem).join('')+'<div class="chips">'+button('Audition B','audition()')+(coach==='Mixing'?button('Solo kick + bass','isolate()'):'')+'</div>'
+ if(local)meta=localMeta(current,prior);
+ $('work').innerHTML='<div class="between"><h2>'+(coach==='Creative'?'Creative ideas':'Analysis')+'</h2>'+(entries.length?'<select id="revision" aria-label="Analysis history" onchange="review(this.value)">'+revisionList+'</select>':'<small>Sample take</small>')+'</div><div class="meta">'+esc(meta)+'</div>'+(local?measurementTable(current):'')+takeStyle()+'<div class="between"><h3>Recommendations</h3><small>'+done+' of '+total+' done'+(ignored?' · '+ignored+' ignored':'')+'</small></div><div class="progress"><div style="width:'+(total?done/total*100:0)+'%"></div></div>'+list.map(renderItem).join('')+(local?'':'<div class="chips">'+button('Audition B','audition()')+(coach==='Mixing'?button('Solo kick + bass','isolate()'):'')+'</div>')
 }
 function review(id){
  cancelPass();
@@ -293,7 +311,7 @@ function undoDraft(){
 }
 function setTopic(){
  const lyric=coach==='Lyrics';
- const topic=lyric?selection?.text||'Select text in the lyric editor.':findings()[selected][0];
+ const topic=lyric?selection?.text||'Select text in the lyric editor.':(findings()[selected]||findings()[0])[0];
  $('topic').innerHTML='<small>'+esc(lyric?'Lyric selection':label(current.c)+' · '+current.c.section)+'</small>'+esc(topic)
 }
 function conversation(){return state.chats[coach]??=[]}
@@ -313,6 +331,7 @@ function styleAdvice(){
 }
 function guidance(q){
  if(/style|reference|direction|sound like/i.test(q)&&current.c.style)return styleAdvice();
+ if(current.c.source==='local')return localGuidance(q);
 
  const [title,body,step]=findings()[selected];
  if(/alternative|instead|another/i.test(q))return ({
@@ -334,7 +353,7 @@ function renderChat(){
  const prompts=lyric?['Suggest alternatives','Find a rhyme']:['How do I try this?','Why?','Another option'];
  if(!lyric&&current.c.style)prompts.push('Use my references');
  $('quick').innerHTML=prompts.map(q=>button(q,'submitChat(this.textContent)')).join('');
- $('log').innerHTML='<div class="msg"><b>'+coach+' Coach</b>'+esc(lyric?'Select a word or passage and I’ll keep it in focus while we work.':findings()[selected][1])+'</div>';
+ $('log').innerHTML='<div class="msg"><b>'+coach+' Coach</b>'+esc(lyric?'Select a word or passage and I’ll keep it in focus while we work.':(findings()[selected]||findings()[0])[1])+'</div>';
  for(const message of conversation())addMessage(message);
  $('log').insertAdjacentHTML('beforeend','<div id="choice"></div>');drawChoices();
  $('log').scrollTop=$('log').scrollHeight;

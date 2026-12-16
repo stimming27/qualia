@@ -7,19 +7,27 @@ function stamp(seconds){
 }
 function rangeText(c){
  if(!Number.isFinite(c.start))return '';
+ if(c.source==='local')return secondsRange(c);
  const first=Math.floor(c.start/2)+1;
  const last=Math.ceil(c.end/2);
  return (first===last?'Bar '+first:'Bars '+first+'–'+last)+' · '+stamp(c.start)+'–'+stamp(c.end);
 }
 function defaultName(c){
  if(!c.cycle)return 'Manual pass';
+ if(c.source==='local')return 'Range '+secondsRange(c);
  return markerFor(c.start,c.end)?.name||rangeText(c).split(' · ')[0];
 }
 function draftName(c){
- return state.rangeNames[c.start+'-'+c.end]||'';
+ return state.rangeNames[rangeKey(c)]||'';
 }
 function syncRange(){
- Object.assign(configuration,state.timeline);
+ if(configuration.source==='local'){
+  const l=state.local;
+  Object.assign(configuration,{start:l.start,end:l.end,cycle:l.cycle,sourceId:l.sourceId,sourceName:state.sources[l.sourceId]?.name||''});
+ }else{
+  delete configuration.sourceId;delete configuration.sourceName;
+  Object.assign(configuration,state.timeline);
+ }
  configuration.section=draftName(configuration)||defaultName(configuration);
 }
 function setRange(start,end,cycle=true){
@@ -42,7 +50,7 @@ function setMarker(i){
 }
 function renameRange(input){
  const c=configuration;
- state.rangeNames[c.start+'-'+c.end]=input.value.trim();
+ state.rangeNames[rangeKey(c)]=input.value.trim();
  c.section=input.value.trim()||defaultName(c);
  updateAB();
 }
@@ -99,9 +107,12 @@ function bindRuler(){
  ruler.onpointercancel=renderSettings;
 }
 function samePass(c,prior){
+ if((c.source==='local')!==(prior.source==='local'))return false;
+ if(c.source==='local')return sourceFamily(c.sourceId)===sourceFamily(prior.sourceId)&&c.start===prior.start&&c.end===prior.end;
  return c.mode===prior.mode&&label(c)===label(prior)&&c.start===prior.start&&c.end===prior.end;
 }
 function updateAB(){
+ if(!$('listen'))return persist();
  document.querySelectorAll('#ab button').forEach((b,i)=>{
   const on=Boolean(i)===configuration.b;
   b.classList.toggle('on',on);b.setAttribute('aria-pressed',on)
@@ -109,10 +120,12 @@ function updateAB(){
  const repeat=current.date&&samePass(configuration,current.c)&&configuration.cycle;
  const changed=state.style.trim()!==(current.c.style||'');
  let hint=configuration.cycle?'Capture one cycle, or drag the yellow ruler to change the range.':'Listen from the playhead, then press Stop.';
- if(configuration.b)hint=descriptions[coach][1];
+ if(configuration.source==='local')hint=!localReady()?'Choose a WAV bounce to measure it. The audio stays on this device.':configuration.cycle?'Listen plays the range once, then measures its exact samples.':'Listen from the playhead, then press Stop & analyze.';
+ else if(configuration.b)hint=descriptions[coach][1];
  if(changed)hint='Your style and references apply to the next take.';
  $('help').textContent=hint;
  $('listen').innerHTML=icon('wave')+(repeat?'Reassess':'Listen');
+ $('listen').disabled=configuration.source==='local'&&!localReady();
  persist()
 }
 function captureControls(active){
@@ -120,7 +133,7 @@ function captureControls(active){
  $('settings').classList.toggle('busy',active);
  $('settings').querySelectorAll('button,input,select,textarea').forEach(el=>el.disabled=active&&el.id!=='listen');
  $('wave').inert=active;
- $('ruler').inert=active;
+ if($('ruler'))$('ruler').inert=active;
  if(active){
   $('listen').textContent=configuration.cycle?'Cancel capture':'Stop & analyze';
   $('help').textContent=configuration.cycle?'Listening for one cycle…':'Listening from '+timecode(manualStart)+'…';
@@ -136,7 +149,8 @@ function beginPass(){
   else finishPass(readPosition());
   return
  }
- if(configuration.mode===2&&configuration.ids.length<2)return notify('Select at least two tracks');
+ if(configuration.source==='local'&&!localReady())return notify('Choose a WAV file first');
+ if(configuration.source!=='local'&&configuration.mode===2&&configuration.ids.length<2)return notify('Select at least two tracks');
  pause();
  if(configuration.cycle||duration-position<.1)position=0;
  manualStart=position;
@@ -146,6 +160,15 @@ function beginPass(){
 function finishPass(end){
  const c=structuredClone(configuration);
  const start=manualStart;
+ if(c.source==='local'){
+  cancelPass();
+  if(!c.cycle){
+   c.start=Math.round((offset+start)*1e6)/1e6;c.end=Math.round((offset+end)*1e6)/1e6;
+   if(c.section==='Manual pass')c.section='From '+c.start.toFixed(3)+' s';
+  }
+  if(c.end-c.start<.1)return notify('Listen for a longer passage.');
+  return saveLocalTake(c)
+ }
  let measured=peak;
  if(!c.cycle){
   c.start=Number(start.toFixed(2));c.end=Number(end.toFixed(2));
@@ -157,11 +180,11 @@ function finishPass(end){
  if(end-start<.1)return notify('Listen for a longer passage.');
  saveTake(c,measured)
 }
-function saveTake(c,measured){
+function saveTake(c,measured,extra={}){
  c.style=state.style.trim();
  const previous=current.date&&samePass(c,current.c)&&coach!=='Lyrics';
- const carry=previous&&c.style===(current.c.style||'');
- const entry={coach,c,date:Date.now(),peak:measured,lyrics:state.lyrics,status:carry?{...current.status}:{},ref:previous?current.date:0};
+ const carry=previous&&c.style===(current.c.style||'')&&c.sourceId===current.c.sourceId;
+ const entry={coach,c,date:Date.now(),peak:measured,lyrics:state.lyrics,status:carry?{...current.status}:{},ref:previous?current.date:0,...extra};
  state.history.unshift(entry);current=entry;selected=0;state.last[coach]=entry.date;persist();
  renderHeader();
  if(coach==='Lyrics'){notify('Draft saved to History');return}

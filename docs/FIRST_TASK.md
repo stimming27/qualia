@@ -1,5 +1,7 @@
 # Proposed first task — measure a real stereo mix
 
+Status: implemented on the `phase-1-local-wav` branch. Measurement code is in `dist/measure.js`, the Mixing Coach source in `dist/local.js`, and the checks in `tests/`. Only uncompressed WAV is read, so samples and sample rate are exact; other formats get a clear message.
+
 Give Mixing Coach a local WAV input alongside the synthesized demo. The user should be able to select a real bounce, listen to a passage, capture reproducible measurements and compare it with a revised bounce. This is a proposed development task for the exported project.
 
 ## Implementation
