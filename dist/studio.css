@@ -1,0 +1,210 @@
+body{padding:2vh 1.5vw;display:grid;place-items:center}
+#app{width:min(1510px,97vw);height:clamp(665px,94svh,970px);display:flex;flex-direction:column}
+header{padding:15px 22px;gap:18px}
+.logo{white-space:nowrap}
+#project{flex:1;padding:0 20px;border-left:1px solid var(--line);min-width:0}
+.song{max-width:100%}
+.song strong,.song small{display:block;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.song strong{font-size:17px}
+.art{width:40px;height:40px}
+#coach{width:auto}
+main{display:grid;grid-template-columns:minmax(265px,25%) minmax(395px,1fr) minmax(306px,29%);min-height:0;flex:1}
+section{padding:22px;min-width:0;overflow:auto;scrollbar-width:thin;scrollbar-color:#454c50 transparent}
+#work{background:#101416;border-inline:1px solid var(--line)}
+#coachPanel{display:flex;flex-direction:column;gap:14px}
+#log{flex:1;min-height:150px;max-height:none}
+#quick{margin:0;gap:6px}
+#quick button{padding:7px 10px;font-size:14px}
+h2{font-size:19px;letter-spacing:-.4px}
+h2 svg{margin-right:7px;vertical-align:-3px;color:var(--mint)}
+h3{font-size:16px}
+#jumps{display:none}
+.eyebrow{font-size:12px;text-transform:uppercase;letter-spacing:1.3px;color:#a7b1b4;margin:19px 0 9px;font-weight:600}
+.modes{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.modes button{flex-direction:column;padding:10px 1px;gap:5px;font-size:14px;min-height:70px}
+.modes svg{height:21px;width:21px}
+label{display:grid;gap:6px;margin-top:13px;color:#c2cace;font-size:14px}
+select,input,textarea{width:100%;color:#f5f8f8;font-size:16px}
+textarea{resize:vertical}
+#settings select{font-size:15px}
+.wave{margin:17px 0 12px}
+.wave .between{padding:9px;gap:3px;flex-wrap:wrap}
+.wave .between:first-child{align-items:start}
+#clock{font-size:12px}
+canvas{height:100px}
+#play{width:34px;height:34px}
+#loop{padding:7px}
+#ab{gap:5px}
+#ab button{padding:7px 10px}
+#settings .primary{width:100%;margin-top:12px}
+.meter{width:46px}
+#topic,.context{padding:12px 14px;border-radius:9px;background:#1d2b28;color:#b6e7d5;overflow-wrap:anywhere;font-size:14px;border:1px solid #30433e}
+#topic{border-left:3px solid #73c6a7;max-height:128px;overflow:auto;flex-shrink:0;white-space:pre-wrap}
+#topic small{display:block;margin-bottom:4px;color:#a7bcb6}
+.msg{margin:0 0 12px;max-width:96%;font-size:15px;line-height:1.55}
+.msg.me{background:#203b33}
+#composer{gap:7px}
+#composer input{min-width:0;width:1px}
+#composer button{padding:11px 12px;font-size:14px}
+#history{min-height:22px}
+footer{padding:9px 21px}
+#revision{font-size:14px;width:auto;max-width:53%;padding-block:8px}
+.progress{height:5px;border-radius:20px;background:#303638;margin:9px 0 18px;overflow:hidden}
+.progress div{background:var(--mint);height:100%;transition:width .2s}
+.result{border:1px solid #30373a;border-radius:12px;background:#191e21;margin-bottom:10px;padding:13px 15px}
+.result.focus{border-color:#4e816e;background:#1a2323}
+.result .heading{justify-content:flex-start;flex:1;text-align:left;border:0;background:none;font-size:16px;padding:0;gap:9px}
+.check{height:22px;width:22px;border:1px solid #5b696e;padding:0;border-radius:6px;flex-shrink:0}
+.check.checked{background:var(--mint);color:#112821}
+.status{color:#bac4ca;font-size:13px;white-space:nowrap}
+.status.active{color:var(--mint)}
+.result p{font-size:15px;line-height:1.55;margin:13px 0;color:#c6cfd2}
+.result .step{background:#101817;border-radius:8px;color:#abebd3;padding:12px}
+.result .chips{gap:7px;margin-bottom:1px}
+.result .chips button{font-size:14px;padding:8px 10px}
+#work .meta{margin:8px 0 16px;font-size:14px;overflow-wrap:anywhere}
+.subtle{border:0;background:none;color:var(--mint);padding:4px}
+#lyrics{min-height:330px;flex:1;font-size:19px;line-height:1.85;resize:vertical;background:#151b1e;padding:22px;border:1px solid #354143}
+#lyrics::selection{background:#356d5c;color:white}
+.writing{display:flex;flex-direction:column;gap:12px}
+#choice{margin-top:12px}
+#choice button{width:100%;justify-content:flex-start;margin-bottom:8px;text-align:left;white-space:pre-wrap}
+#goal{min-height:110px}
+.note{font-size:14px;color:#b0bcc0;margin:11px 0;overflow-wrap:anywhere}
+#saveVersion{width:100%;margin-top:10px}
+#msgQuote{font-size:14px;white-space:pre-wrap;max-height:160px;overflow:auto;overflow-wrap:anywhere;color:var(--mint)}
+button:disabled{opacity:.45;cursor:default}
+dialog{overflow-wrap:anywhere}
+@media(max-width:1180px){
+body{padding:0}
+#app{width:100%;height:max(100svh,655px);border-radius:0;border:none}
+section{padding:16px}
+main{grid-template-columns:minmax(250px,26%) minmax(350px,1fr) minmax(275px,29%)}
+}
+@media(max-width:905px){
+body{display:block}
+#app{height:auto;overflow:visible}
+main{display:flex;flex-direction:column}
+#jumps{display:flex;position:sticky;top:0;background:#15181af5;border-bottom:1px solid var(--line);z-index:2;padding:8px 14px;gap:7px}
+#jumps button{flex:1;padding:8px 3px}
+section{overflow:visible;scroll-margin-top:58px}
+#work{border-inline:none;border-block:1px solid var(--line)}
+#log{max-height:395px;min-height:100px;flex:auto}
+header{display:grid;grid-template-columns:1fr auto;padding:14px 16px;gap:12px}
+#project{grid-column:1;grid-row:2;padding:0;border:none}
+#session{justify-self:end}
+#coach{max-width:45vw;font-size:14px;padding-left:9px}
+.logo{font-size:16px;gap:5px}
+.modes{grid-template-columns:repeat(4,1fr)}
+.fields{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.fields label:nth-child(3){grid-column:1/-1}
+.wave{margin-top:13px}
+canvas{height:80px}
+#lyrics{min-height:290px}
+#work{order:1}
+#settings{order:0}
+.writing#work{order:-1}
+#coachPanel{order:2}
+#settings .primary{margin-top:6px}
+.note{margin:7px 0}
+.result{padding:13px}
+footer{padding:10px 15px}
+}
+@media(max-width:540px){
+.modes{grid-template-columns:1fr 1fr}
+.modes button{min-height:45px;flex-direction:row;gap:7px}
+#settings select{font-size:16px}
+#revision{max-width:46%}
+.result .heading{font-size:15px}
+#session{padding:8px 10px}
+#coach{min-width:0}
+}
+#choice #replace button{width:auto;flex-shrink:0;margin:0}
+#choice #replace input{width:0;flex:1}
+@media(min-width:906px){
+#settings{padding-block:16px}
+#settings .eyebrow{margin-block:12px 7px}
+.modes button{min-height:55px;padding:6px 2px}
+#settings label{margin-top:9px}
+#settings select{padding-block:8px}
+.wave{margin-top:12px}
+#settings .primary{margin-top:5px}
+}
+@media(min-width:906px) and (max-height:830px){
+body{padding:0}
+#app{height:100svh;width:100%;border-radius:0}
+header{padding-block:9px}
+#settings{padding-block:12px}
+.modes button{min-height:40px;flex-direction:row;font-size:14px;gap:4px}
+.modes svg{width:15px}
+.wave canvas{height:75px}
+#help{font-size:13px}
+#settings .primary{padding-block:10px}
+}
+@media(max-width:905px){
+header{display:flex;flex-wrap:wrap}
+.logo{flex:1}
+#project{order:3;flex:1 0 55%;max-width:calc(100% - 105px)}
+#session{order:4}
+.song{gap:9px}
+#project .art{width:36px;height:36px}
+}
+#settings .styleLabel{margin-top:14px}
+.styleLabel span{display:flex;align-items:center;justify-content:space-between;font-weight:600;color:#eff7f5}
+.styleLabel small{font-weight:400}
+#stylePrompt{display:block;resize:vertical;min-height:74px;line-height:1.42;padding:9px 11px;background:#101618;border-color:#3a4846;font-size:15px}
+#stylePrompt::placeholder,#rangeName::placeholder{opacity:1;color:#9daaaa}
+.timeline{margin:13px 0 0}
+#loop{padding:3px 6px;background:none;border-color:transparent;color:var(--gray)}
+#loop[aria-pressed=true]{color:#ffda73}
+#loop svg{width:16px}
+.ruler{margin:4px 0 0;cursor:crosshair;height:20px;position:relative;background:#303638;border-radius:4px;overflow:hidden;touch-action:none}
+#stripe{position:absolute;inset-block:0;background:#f4c957;border-radius:4px}
+.ruler:after{content:'';position:absolute;inset:0;background:repeating-linear-gradient(90deg,#090f1159 0 1px,transparent 1px 8.33333%)}
+.markers{display:grid;grid-template-columns:repeat(3,1fr);gap:2px;margin:3px 0 4px}
+.markers button{background:#252b2e;color:#abb6be;border:none;border-radius:4px;font-size:13px;padding:5px 0}
+.markers button[aria-pressed=true]{background:#423a24;color:#ffda73}
+.rangeLine{font:13px/1.5 ui-monospace,monospace;color:#d4dddf}
+.rangeLine button{font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+#settings .nameField{position:relative;margin:3px 0}
+.nameField svg{position:absolute;top:9px;right:11px;width:16px;color:#98acaa;pointer-events:none}
+#rangeName{font-size:15px;line-height:1.25;padding:7px 34px 7px 10px}
+#settings .wave{margin-block:10px}
+#settings canvas{height:76px}
+#settings .wave .between{padding:6px 9px}
+#settings .wave .between:first-child{font-size:12px;padding-bottom:0}
+#settings #help{font-size:13px;line-height:1.35;margin:8px 0}
+#settings #listen{position:sticky;bottom:0;z-index:1;box-shadow:0 10px 0 var(--bg)}
+#settings.busy #listen{background:#f4c957;border-color:#f4c957}
+#settings.busy .wave{border-color:#e6c36d}
+.takeStyle{margin:0 0 15px;padding:10px 14px;max-height:126px;overflow:auto;color:#dbe8e5;background:#1a2223;border-radius:8px;font-size:15px;white-space:pre-wrap;overflow-wrap:anywhere}
+.takeStyle small{display:block;color:var(--mint);margin-bottom:3px}
+#topic,.meta,.result p{overflow-wrap:anywhere}
+@media(max-width:905px){
+ #settings .fields{display:block}
+ #settings #listen{position:static}
+ #stylePrompt,#rangeName{font-size:16px}
+ .markers button{padding-block:9px}
+ .ruler{height:26px}
+}
+@media(min-width:906px) and (max-height:880px){
+ #settings .styleLabel{margin-top:10px}
+ #stylePrompt{height:68px;min-height:60px;font-size:14px}
+ #settings canvas{height:59px}
+ #settings .timeline{margin-top:8px}
+ #settings .wave{margin-block:7px}
+ #settings .modes button{min-height:39px;flex-direction:row;font-size:13px;gap:4px}
+ #settings .modes svg{width:16px}
+ #settings .eyebrow{margin:6px 0}
+}
+
+@media(min-width:906px){
+ #settings .modes button{min-height:44px;flex-direction:row;gap:5px;font-size:14px}
+ #settings .modes svg{width:16px}
+ #settings .eyebrow{margin:8px 0}
+ #settings .rangeLine{flex-wrap:wrap}
+}
+@media(min-width:906px) and (max-width:1150px){
+ #settings .modes button{font-size:13px;gap:3px}
+ #settings .modes svg{width:14px}
+}

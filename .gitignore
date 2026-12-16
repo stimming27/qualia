@@ -1,0 +1,25 @@
+# Local settings and secrets
+.DS_Store
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Development output
+node_modules/
+__pycache__/
+build/
+DerivedData/
+*.xcuserstate
+
+# Personal audio and Logic sessions
+*.wav
+*.aif
+*.aiff
+*.mp3
+*.m4a
+*.logicx/
+
+# Archives and exports
+*.zip

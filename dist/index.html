@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Music Coach Studio</title>
+<style>
+*{box-sizing:border-box} :root{color-scheme:dark;--bg:#15181a;--line:#34393c;--mint:#92edc8;--gray:#a4aeb5}
+body{margin:0;background:radial-gradient(ellipse at 50% 0,#1b2528,#0b0e10 75%);color:#f3f6f7;font:16px/1.45 'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;min-height:100svh;padding:4vh 16px;display:grid;place-items:center}
+button,input,select,textarea{font:inherit;color:inherit;min-width:0;border:1px solid var(--line);border-radius:9px;background:#202427;padding:10px 13px}
+select{appearance:none;background:#202427 url("data:image/svg+xml,%3Csvg width='12' height='8' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='m1 1 5 5 5-5' stroke='%23aec2bd' fill='none' stroke-width='1.6'/%3E%3C/svg%3E") right 13px center no-repeat;padding-right:34px}
+button,select,summary{cursor:pointer;touch-action:manipulation}button{display:inline-flex;align-items:center;gap:8px;justify-content:center;font-weight:550;font-size:14px;transition:background .15s,border-color .15s}button:hover,select:hover{border-color:#73978a;filter:brightness(1.12)}button:active{transform:translateY(1px)}:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
+svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+h1,h2,h3,p{margin:0}h1,h2{font-size:22px;letter-spacing:-.7px}h3{font-size:17px}small,.quiet,.meta{font-size:13px;color:var(--gray)}.row,header,footer,nav,.logo,.song,.between{display:flex;align-items:center;gap:10px}.between,header,footer{justify-content:space-between}
+#app{width:min(860px,100%);min-width:0;background:var(--bg);border:1px solid #383f42;border-radius:18px;overflow:hidden;box-shadow:0 22px 65px #0008}
+header,footer{padding:16px 26px}header{border-bottom:1px solid var(--line)}.logo{white-space:nowrap;font-size:19px;font-weight:650;letter-spacing:-.7px}.logo svg{color:var(--mint);width:30px;height:30px;stroke-width:2.5}
+#coach,.on{background-color:#1b332d;color:var(--mint);border-color:#4c7969}#coach{width:auto;font-size:14px;font-weight:600}
+#project{padding:20px 26px}.song{background:transparent;text-align:left;border:none;padding:0;gap:14px}.song strong{display:block;font-size:22px;letter-spacing:-.6px;overflow-wrap:anywhere}.song span{min-width:0}.song svg{width:15px;color:#9ba9ae}.art{width:56px;height:56px;position:relative;overflow:hidden;flex-shrink:0;border-radius:9px;background:radial-gradient(circle at 50% 50%,#ffdc8d 0 14%,#f9673a 15%,#d53a26 42%,#481c31 85%)}.art:before,.art:after{content:"";position:absolute;left:-12%;top:49%;width:130%;height:90%;background:repeating-radial-gradient(ellipse at center bottom,#241822 0 3px,#ba4c36 3px 4px);transform:rotate(-13deg);border-radius:50%}.art:after{top:68%;transform:rotate(24deg);filter:brightness(.65)}
+.wave{background:#0e1315;border:1px solid #353c40;border-radius:12px;overflow:hidden}.wave .between{padding:12px 16px;font-size:13px;color:#b4c2c6}.wave .between:last-child{flex-wrap:wrap;border-top:1px solid #293234}.dot{width:7px;height:7px;background:var(--mint);border-radius:50%;display:inline-block;box-shadow:0 0 10px #93efc14d}#clock{white-space:nowrap;font:13px monospace;color:#d4e3df}canvas{width:100%;height:146px;display:block;touch-action:none;cursor:crosshair}#play{width:38px;height:38px;padding:0;border-radius:50%;color:var(--mint);background:#1e3630;border-color:#3a5b51}#ab button,.chip{font-size:13px;padding:8px 11px}.meter{width:74px;height:12px;background:repeating-linear-gradient(90deg,transparent 0 4px,#0e1315 4px 6px),linear-gradient(to right,#79d2ac var(--peak,75%),#263338 0)}.primary{background:var(--mint);color:#122b23;border-color:var(--mint);padding:13px 24px;font-size:16px;min-width:150px}.action{margin-top:19px}.action p{font-size:14px;color:var(--gray);max-width:470px}.action button{flex-shrink:0}.chips{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.chips button{padding:9px 13px}.card,details,.msg{border:1px solid var(--line);padding:16px;border-radius:11px;margin-top:12px;background:#1d2124}summary{font-size:16px;font-weight:600;color:#f3f6f7}summary::marker{color:var(--mint)}details p,.card p{margin:9px 0;color:#c4cdd1}details .try{background:#101817;border-radius:7px;color:var(--mint);padding:12px}.listbtn{width:100%;display:flex;justify-content:space-between;text-align:left;margin-top:10px;overflow-wrap:anywhere}.listbtn small{display:block;font-weight:400}.listbtn span{min-width:0}.msg{white-space:pre-wrap;max-width:89%;overflow-wrap:anywhere}.me{margin-left:auto;background:#193b32}.msg b{display:block;color:var(--mint);font-size:13px;margin-bottom:5px}#log{max-height:320px;min-height:195px;overflow-y:auto}.chatbar input{flex:1}.chatbar button{min-width:0;padding:10px 18px}footer{border-top:1px solid var(--line);color:var(--gray);font-size:13px}footer button{border:0;padding:0;background:none;color:#c5d0d5;font-size:13px}dialog{width:min(480px,93vw);border-radius:15px;color:white;border:1px solid #414b4d;background:#171c1f;padding:20px;max-height:85svh}dialog::backdrop{background:#05090ace}dialog .between{margin-bottom:15px}dialog label{margin-bottom:14px}dialog h3{margin-top:18px}.wrap{flex-wrap:wrap}.small{font-size:14px;color:var(--gray);margin-top:6px}.notice{color:var(--mint);font-size:14px;margin-top:8px}#toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);padding:12px 18px;border:1px solid #4e776b;background:#1d3b31;color:#d6ffed;border-radius:10px;width:max-content;max-width:90%;box-shadow:0 5px 20px #0007;z-index:4}
+</style><link rel="stylesheet" href="studio.css"></head>
+<body>
+<div id="app">
+<header><div class="logo"><svg viewBox="0 0 24 24"><path d="M2 9v6M7 5v14M12 2v20M17 7v10M22 10v4"/></svg>Music Coach</div><div id="project"></div><select id="coach" aria-label="Choose coach"></select><button onclick="historyPanel()" id="session">History</button></header>
+<nav id="jumps"><button onclick="jump('settings')">Settings</button><button id="jumpWork" onclick="jump('work')">Analysis</button><button onclick="jump('coachPanel')">Chat</button></nav>
+<main>
+<section id="settings" aria-label="Settings"></section>
+<section id="work" aria-label="Workspace"></section>
+<section id="coachPanel" aria-label="Coach chat">
+<h2 id="chatHeading"></h2>
+<div id="topic"></div>
+<div id="log" aria-live="polite"></div>
+<div id="quick" class="chips"></div>
+<form id="composer" class="row chatbar"><input placeholder="Ask your coach…" id="question" aria-label="Ask your coach" required maxlength="600"><button class="primary">Send</button></form>
+</section>
+</main>
+<footer><span>Demo · Synthesized audio &amp; sample advice</span><button id="history"></button></footer>
+</div>
+<dialog id="modal"></dialog><div id="toast" role="status" hidden></div>
+<script src="audio.js"></script><script src="capture.js"></script><script src="app.js"></script></body></html>
