@@ -137,6 +137,9 @@ public:
 
     std::vector<Line> lines;
     std::vector<Attachment> pending;   // sent with the next message, then cleared
+    juce::var brief, plan;             // the session's brief and plan, as the coach set them
+    juce::String awaitPass;            // the coach waits for the next pass (what it is for)
+    bool passReady = false;            // a pass arrived while it waited: continue when free
     std::vector<ChangeSet> sets;   // newest last
     std::atomic<bool> busy { false };
 
@@ -235,12 +238,16 @@ public:
         }
         o->setProperty ("lines", ls);
         o->setProperty ("sets", ss);
+        o->setProperty ("brief", brief);
+        o->setProperty ("plan", plan);
         return juce::var (o);
     }
 
     void fromVar (const juce::var& v)
     {
         lines.clear(); sets.clear();
+        brief = v.getProperty ("brief", {});
+        plan = v.getProperty ("plan", {});
         if (auto* ls = v.getProperty ("lines", {}).getArray())
             for (const auto& l : *ls) lines.push_back ({ l.getProperty ("who", {}).toString(), l.getProperty ("text", {}).toString(),
                                                          l.getProperty ("from", {}).toString() });
@@ -299,6 +306,7 @@ public:
         std::function<void (const juce::String&)> send;   // takes st().pending with it
         std::function<void()> apply, reject, undo;
         std::function<bool()> isMain;
+        std::function<void()> start;                         // begins a guided session (empty conversation)
     };
 
     explicit CoachView (Actions a) : actions (std::move (a))
@@ -443,6 +451,17 @@ private:
 
     void timerCallback() override { refresh(); }
 
+    // Opening the Coach tab on a project with no conversation lets the coach start the session.
+    void visibilityChanged() override
+    {
+        if (isShowing() && ! startedHere && actions.start && actions.state && actions.state() != nullptr
+            && st().lines.empty() && ! st().busy)
+        {
+            startedHere = true;
+            actions.start();
+        }
+    }
+
     // Your messages: bold, in Qualia's violet, on their own line under "You". The coach's: light
     // grey. Messages from Qualia itself (applied, undone): smaller and dimmer.
     void rebuildLog()
@@ -469,6 +488,11 @@ private:
             {
                 add ("Coach\n", juce::Colour (0xff7fd1b9), 12.0f, true);
                 add (l.text + "\n\n", juce::Colour (0xffe6e6e6), 14.0f, false);
+            }
+            else if (l.who == "Plan")
+            {
+                add ("Plan\n", juce::Colour (0xffb58cff), 12.0f, true);
+                add (l.text + "\n\n", juce::Colour (0xffd9c6ff), 13.5f, false);
             }
             else if (l.who == "Check")
             {
@@ -520,6 +544,7 @@ private:
                         juce::dontSendNotification);
     }
 
+    bool startedHere = false;
     CoachState fallback;   // shown when the project has no Qualia on Stereo Out
     CoachState& st() { auto* s = actions.state ? actions.state() : nullptr; return s != nullptr ? *s : fallback; }
     Actions actions;

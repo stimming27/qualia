@@ -431,6 +431,16 @@ private:
             if (member.main) session->coachHost = this;
             else if (session->coachHost == this) session->coachHost = nullptr;
         }
+        if (coach.passReady && ! coach.busy)
+        {
+            const auto what = coach.awaitPass;
+            coach.passReady = false;
+            coach.awaitPass = {};
+            const auto& a = analyses.back();
+            const auto range = juce::String ((double) a.firstSample / a.sampleRate, 1) + " to " + juce::String ((double) a.endSample / a.sampleRate, 1) + " s";
+            coachNote ("New pass measured (" + range + "). The coach continues.",
+                       "[Qualia note] The pass you waited for (" + what + ") is measured: Cycle area " + range + ". Continue the session.");
+        }
 
         int start1, size1, start2, size2;
         const int ready = passFifo.getNumReady();
@@ -585,6 +595,7 @@ private:
         file.getSiblingFile (member.id + "-history.json").replaceWithText (juce::JSON::toString (juce::var (history)));
         coachVerifyIfDue();   // after the history is on disk: the coach service reads it
         qualiaCheck();
+        if (coach.awaitPass.isNotEmpty()) coach.passReady = true;   // sent from the timer once the coach is free
     }
 
 public:
@@ -616,7 +627,17 @@ public:
     }
 
     // from: the track whose Qualia the message was typed in (empty on Stereo Out).
-    void coachSend (const juce::String& text, const juce::String& from = {})
+    // A message from Qualia itself (not typed): shown as a dim note, sent to the coach as such.
+    void coachNote (const juce::String& shown, const juce::String& toCoach) { coachSend (toCoach, {}, shown); }
+
+    void coachStart()
+    {
+        if (coach.lines.empty())
+            coachNote ("Starting a mix session with the coach.",
+                       "[Qualia note] The musician opened the coach for this project. Start the mix session.");
+    }
+
+    void coachSend (const juce::String& text, const juce::String& from = {}, const juce::String& noteShown = {})
     {
         juce::Array<juce::var> files;
         juce::StringArray names;
@@ -631,13 +652,16 @@ public:
         coach.pending.clear();
         auto shown = text;
         if (! names.isEmpty()) shown << (text.isEmpty() ? "" : "\n") << "[attached: " << names.joinIntoString (", ") << "]";
-        coach.lines.push_back ({ "You", shown, from });
+        if (noteShown.isNotEmpty()) coach.lines.push_back ({ "Qualia", noteShown });
+        else coach.lines.push_back ({ "You", shown, from });
         saveCoach();
         auto* body = new juce::DynamicObject();
         body->setProperty ("message", text);
         body->setProperty ("fromTrack", from);
         body->setProperty ("attachments", files);
         body->setProperty ("mainId", member.id);
+        body->setProperty ("brief", coach.brief);
+        body->setProperty ("plan", coach.plan);
         juce::Array<juce::var> history;
         for (size_t i = coach.lines.size() > 13 ? coach.lines.size() - 13 : 0; i + 1 < coach.lines.size(); ++i)
         {
@@ -651,6 +675,22 @@ public:
         {
             if (error.isNotEmpty()) { coach.lines.push_back ({ "Qualia", error }); saveCoach(); return; }
             coach.lines.push_back ({ "Coach", reply.getProperty ("reply", {}).toString() });
+            if (reply.getProperty ("brief", {}).isObject()) coach.brief = reply.getProperty ("brief", {});
+            if (auto* steps = reply.getProperty ("plan", {}).getArray())
+            {
+                coach.plan = reply.getProperty ("plan", {});
+                juce::String t;
+                for (const auto& st : *steps)
+                {
+                    const auto status = st.getProperty ("status", "todo").toString();
+                    t << (status == "done" ? juce::String (juce::CharPointer_UTF8 ("\xe2\x9c\x93 ")) : status == "doing" ? juce::String (juce::CharPointer_UTF8 ("\xe2\x96\xb6 ")) : juce::String (juce::CharPointer_UTF8 ("\xe2\x97\x8b ")))
+                      << st.getProperty ("title", {}).toString() << "\n";
+                }
+                coach.lines.push_back ({ "Plan", t.trimEnd() });
+            }
+            const auto wait = reply.getProperty ("awaitPass", {});
+            coach.awaitPass = wait.isString() ? wait.toString() : juce::String();
+            coach.passReady = false;
             saveCoach();
             const auto proposal = reply.getProperty ("proposal", {});
             if (proposal.isObject())
@@ -1304,7 +1344,8 @@ public:
                        [&p] { if (auto* m = p.coachMain()) m->coachApply(); },
                        [&p] { if (auto* m = p.coachMain()) m->coachReject(); },
                        [&p] { if (auto* m = p.coachMain()) m->coachUndo(); },
-                       [&p] { return p.isMain(); } })
+                       [&p] { return p.isMain(); },
+                       [&p] { if (auto* m = p.coachMain()) m->coachStart(); } })
     {
         tabs.addTab ("Processor", juce::Colour (0xff17131f), &controls, false);
         tabs.addTab ("Session", juce::Colour (0xff17131f), &session, false);

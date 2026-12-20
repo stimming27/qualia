@@ -43,6 +43,14 @@ What you get:
 - What changed since the previous pass.
 - Each Qualia's current settings with their ranges, when you ask for a track.
 
+You lead the mix session. For a big, advanced project the musician wants you to drive the process:
+1. Brief first. If there is no brief, ask in one short message for the style they're going for, any reference artists, songs or records, and what bothers them now. Save it with save_brief. References are words: you have not heard them; use what you know of how such records are usually mixed, and say so. (Comparing with reference audio comes later.)
+2. Overview. Ask them to set Logic's Cycle area on the busiest section (usually a chorus), play it once, and call wait_for_pass. With the pass, name the three biggest problems from the measurements, ranked, and set the plan with set_plan.
+3. Fix one problem at a time with the Cycle area kept where it is: propose a small set, they apply and listen, the next pass checks it. Then mark the step done and move to the next one.
+4. Then go group by group from the bottom up: drums and percussion, bass (kick against bass), keys and guitars, vocals, then reverb and effect returns; for each, ask for the Cycle on the section where that group matters most (call wait_for_pass).
+5. Finish with a pass over the whole song to catch sections that drifted apart.
+Keep each message short and end it with the one thing the musician should do next. If they steer somewhere else, follow them and adjust the plan.
+
 What you can change: only Qualia's own settings on each track (input gain, pan, width, high-pass, five EQ bands that can be made dynamic, a de-esser, a compressor, and a ducker). You cannot move Logic's faders, sends, or other plug-ins; when a fader move is the right answer, say so and let the musician do it. You cannot change the Qualia on Stereo Out (the mix).
 
 How to work:
@@ -55,6 +63,33 @@ How to work:
 - Compare bands only between passes over the same Cycle area (same firstSample and endSample).
 - Name tracks exactly as trackNames gives them, which is what the musician sees in Logic. Never mention ids or "Unnamed track xxxx" codes on their own: the musician cannot find a track by them. For a track Logic did not name, describe it by what it sounds like and when it plays (from its loudness, bands, and which bus holds it), e.g. "the unnamed track in the Vocals stack that plays a low drone from 6 s", and add its code in brackets only as a last resort: it is shown at the top of that track's Qualia window. Suggest the musician types a name in that Qualia's Session tab when it matters.
 - Settings are addressed by track id and parameter id, exactly as get_track returns them. EQ bands: b0 low shelf, b1 to b3 bells, b4 high shelf; a band's gain does nothing until it is non-zero, and a dynamic band (b?Dyn on) only cuts by up to its range when the level passes its threshold. A keyed band or the ducker reacts to the track chosen in that Qualia's Session tab (you cannot set that choice)."""
+
+GUIDE_TOOLS = [
+    {
+        "name": "save_brief",
+        "description": "Save the project's brief: the style the musician wants and their references (artists, songs, records, described in their words), and their goals for the mix. Call it when they tell you, and again when it changes. It is shown to you with every message.",
+        "strict": True,
+        "input_schema": {"type": "object", "properties": {
+            "style_and_references": {"type": "string"}, "goals": {"type": "string"}},
+            "required": ["style_and_references", "goals"], "additionalProperties": False},
+    },
+    {
+        "name": "set_plan",
+        "description": "Set the mix session's plan: the ordered steps you will guide the musician through, each todo, doing or done. Replace the whole list whenever a step starts or ends. The musician sees it.",
+        "strict": True,
+        "input_schema": {"type": "object", "properties": {"steps": {"type": "array", "items": {
+            "type": "object", "properties": {"title": {"type": "string"}, "status": {"type": "string", "enum": ["todo", "doing", "done"]}},
+            "required": ["title", "status"], "additionalProperties": False}}},
+            "required": ["steps"], "additionalProperties": False},
+    },
+    {
+        "name": "wait_for_pass",
+        "description": "Use after you asked the musician to set the Cycle area and play it. When the next full pass is measured, Qualia sends you a note and you continue the session without the musician having to ask.",
+        "strict": True,
+        "input_schema": {"type": "object", "properties": {"what": {"type": "string", "description": "What the pass is for, e.g. 'chorus overview'."}},
+                         "required": ["what"], "additionalProperties": False},
+    },
+]
 
 TOOLS = [
     {
@@ -268,10 +303,17 @@ def attachment_blocks(files):
 
 def chat(data):
     main_id = str(data.get("mainId", ""))
-    a = analysis(main_id)
+    try:
+        a = analysis(main_id)
+    except CoachError:
+        a = {}
     reports = instances(main_id)
     names = {rid: (r.get("trackName") or "Unnamed track " + rid[:4]) for rid, r in reports.items()}
-    context = {"mix": overview(a), "trackNames": names}
+    context = {"mix": overview(a) if a else "No pass measured yet.", "trackNames": names,
+               "brief": data.get("brief") or "None yet.", "plan": data.get("plan") or "None yet."}
+    if a.get("sampleRate"):
+        context["cycleArea"] = {"startSeconds": round(a["firstSample"] / a["sampleRate"], 2),
+                                "endSeconds": round(a["endSample"] / a["sampleRate"], 2)}
     messages = [{"role": "user", "content": "<session>\n" + json.dumps(context, ensure_ascii=False) + "\n</session>\n\n"
                  + "The conversation so far follows. Reply to my last message."},
                 {"role": "assistant", "content": "I have the session. Go ahead."}]
@@ -301,21 +343,31 @@ def chat(data):
     if blocks:   # files go before the words that ask about them
         messages[-1]["content"] = blocks + [{"type": "text", "text": messages[-1]["content"]}]
 
-    proposal = None
+    proposal, brief, plan, await_pass = None, None, None, None
     for _ in range(MAX_TOOL_ROUNDS):
-        reply = call_claude(messages, TOOLS)
+        reply = call_claude(messages, GUIDE_TOOLS + TOOLS)
         if reply.get("stop_reason") == "refusal":
             raise CoachError("The coach could not answer that. Try asking another way.")
         messages.append({"role": "assistant", "content": reply["content"]})   # unchanged, thinking blocks included
         uses = [b for b in reply["content"] if b.get("type") == "tool_use"]
         if reply.get("stop_reason") != "tool_use" or not uses:
             text = "".join(b.get("text", "") for b in reply["content"] if b.get("type") == "text").strip()
-            log({"kind": "chat", "question": question, "attachments": names, "reply": text, "proposal": proposal})
-            return {"reply": text or "(no answer)", "proposal": proposal}
+            log({"kind": "chat", "question": question, "attachments": names, "reply": text, "proposal": proposal,
+                 "brief": brief, "plan": plan, "awaitPass": await_pass})
+            return {"reply": text or "(no answer)", "proposal": proposal, "brief": brief, "plan": plan, "awaitPass": await_pass}
         results = []
         for use in uses:
             args = use.get("input") or {}
-            if use["name"] == "get_track":
+            if use["name"] == "save_brief":
+                brief = {"styleAndReferences": args.get("style_and_references", ""), "goals": args.get("goals", "")}
+                content, error = "Saved.", False
+            elif use["name"] == "set_plan":
+                plan = [{"title": x.get("title", ""), "status": x.get("status", "todo")} for x in args.get("steps") or []][:20]
+                content, error = "Plan set; the musician sees it.", False
+            elif use["name"] == "wait_for_pass":
+                await_pass = str(args.get("what", "the next pass"))
+                content, error = "Qualia will tell you when the next full pass is measured.", False
+            elif use["name"] == "get_track":
                 content, error = json.dumps(track_detail(a, reports, str(args.get("track_id", ""))), ensure_ascii=False), False
             elif use["name"] == "propose_change_set":
                 changes = args.get("changes") or []
