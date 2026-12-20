@@ -11,6 +11,8 @@
 namespace qualia
 {
 
+bool startSystemDictation();   // Dictation.mm
+
 constexpr const char* coachUrl = "http://127.0.0.1:8001";
 
 // One change in a change set, with what is needed to undo it.
@@ -199,10 +201,22 @@ public:
         input.setTextToShowWhenEmpty ("Ask the coach, e.g. \"the vocal gets lost in the chorus\"", juce::Colours::grey);
         input.onReturnKey = [this] { sendInput(); };
         send.onClick = [this] { sendInput(); };
+        dictate.setTooltip ("Speak instead of typing (Mac dictation). Click Send when the text looks right.");
+        dictate.onClick = [this]
+        {
+            input.grabKeyboardFocus();
+            input.moveCaretToEnd();
+            juce::Timer::callAfterDelay (150, [this]
+            {
+                if (! startSystemDictation())
+                    dictationHint = "Dictation is not available here. Turn it on in System Settings > Keyboard > Dictation, "
+                                    "then click in the prompt line and press the dictation key (or Fn twice).";
+            });
+        };
         apply.onClick = [this] { actions.apply(); refresh(); };
         reject.onClick = [this] { actions.reject(); refresh(); };
         undo.onClick = [this] { actions.undo(); refresh(); };
-        for (auto* c : std::initializer_list<juce::Component*> { &log, &input, &send, &apply, &reject, &undo, &status })
+        for (auto* c : std::initializer_list<juce::Component*> { &log, &input, &send, &dictate, &apply, &reject, &undo, &status })
             addAndMakeVisible (c);
         startTimerHz (4);
         refresh();
@@ -212,7 +226,9 @@ public:
     {
         auto r = getLocalBounds().reduced (12);
         auto bottom = r.removeFromBottom (32);
-        send.setBounds (bottom.removeFromRight (80));
+        send.setBounds (bottom.removeFromRight (70));
+        bottom.removeFromRight (6);
+        dictate.setBounds (bottom.removeFromRight (80));
         bottom.removeFromRight (6);
         input.setBounds (bottom);
         r.removeFromBottom (8);
@@ -266,7 +282,7 @@ private:
         reject.setEnabled (pending != nullptr);
         undo.setEnabled (lastApplied != nullptr);
         send.setEnabled (! state.busy);
-        status.setText (state.busy ? "The coach is thinking..." : pending ? "A change set is waiting for you." : "",
+        status.setText (state.busy ? "The coach is thinking..." : pending ? "A change set is waiting for you." : dictationHint,
                         juce::dontSendNotification);
     }
 
@@ -274,6 +290,8 @@ private:
     Actions actions;
     juce::String shown;
     juce::TextEditor log, input;
+    juce::String dictationHint;
+    juce::TextButton dictate { "Dictate" };
     juce::TextButton send { "Send" }, apply { "Apply changes" }, reject { "Reject" }, undo { "Undo last set" };
     juce::Label status;
 };

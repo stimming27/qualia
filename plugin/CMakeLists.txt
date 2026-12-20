@@ -18,7 +18,7 @@ juce_add_plugin(Qualia
   AU_MAIN_TYPE kAudioUnitType_Effect
   COPY_PLUGIN_AFTER_BUILD FALSE)
 
-target_sources(Qualia PRIVATE Source/Plugin.cpp)
+target_sources(Qualia PRIVATE Source/Plugin.cpp Source/Dictation.mm)
 target_include_directories(Qualia PRIVATE Source)
 target_compile_definitions(Qualia PUBLIC
   JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
