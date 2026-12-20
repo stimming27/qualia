@@ -216,6 +216,7 @@ public:
             const juce::ScopedLock sl (session->lock);
             xml.setAttribute ("id", member.id);
             xml.setAttribute ("trackName", member.trackName);
+            xml.setAttribute ("lastTab", lastTab);
             xml.setAttribute ("userName", userName);
         }
         xml.setAttribute ("keySource", keySource);
@@ -268,6 +269,7 @@ public:
             }
             restoredFrom = xml->getStringAttribute ("savedAt");
             restoredTrackName = xml->getStringAttribute ("trackName");
+            lastTab = xml->getIntAttribute ("lastTab", 0);
             {
                 const juce::ScopedLock sl (session->lock);
                 userName = xml->getStringAttribute ("userName");
@@ -603,6 +605,8 @@ public:
     // Coach (Phase 5). Main instance only; everything here runs on the message thread.
     CoachState coach;
     double appliedAtMs = 0, appliedPassSeconds = 0;
+
+    int lastTab = 0;   // the editor's open tab, kept with the project
 
     // The instance that holds the project's coach conversation (the Qualia on Stereo Out), if any.
     Processor* coachMain() const
@@ -1345,11 +1349,13 @@ public:
                        [&p] { if (auto* m = p.coachMain()) m->coachReject(); },
                        [&p] { if (auto* m = p.coachMain()) m->coachUndo(); },
                        [&p] { return p.isMain(); },
-                       [&p] { if (auto* m = p.coachMain()) m->coachStart(); } })
+                       [&p] { if (auto* m = p.coachMain()) m->coachStart(); },
+                       [&p] { if (auto* m = p.coachMain()) m->saveCoach(); } })
     {
         tabs.addTab ("Processor", juce::Colour (0xff17131f), &controls, false);
         tabs.addTab ("Session", juce::Colour (0xff17131f), &session, false);
         tabs.addTab ("Coach", juce::Colour (0xff17131f), &coachView, false);
+        tabs.setCurrentTabIndex (juce::jlimit (0, 2, p.lastTab));   // the tab open last time
         addAndMakeVisible (tabs);
         wordmark = juce::ImageCache::getFromMemory (BinaryData::wordmark_png, BinaryData::wordmark_pngSize);
         timerCallback();
@@ -1361,6 +1367,7 @@ public:
         if (auto* path = std::getenv ("QUALIA_SNAPSHOT"))
         {
             const juce::String prefix (path);
+            if (auto* draft = std::getenv ("QUALIA_SNAPSHOT_TEXT")) coachView.setDraft (juce::String::fromUTF8 (draft));
             juce::Component::SafePointer<Editor> self (this);
             juce::Timer::callAfterDelay (400, [self, prefix]
             {
@@ -1402,8 +1409,11 @@ public:
         g.fillRect (0, headerHeight - 1, getWidth(), 1);
     }
 
+    ~Editor() override { owner.lastTab = tabs.getCurrentTabIndex(); }
+
     void timerCallback() override
     {
+        owner.lastTab = tabs.getCurrentTabIndex();
         const auto name = owner.displayName();
         const auto sub = owner.isMain() ? juce::String ("Mix and coach")
                        : name.startsWith ("Unnamed") ? juce::String ("Type a name in the Session tab") : juce::String ("Track");

@@ -307,6 +307,7 @@ public:
         std::function<void()> apply, reject, undo;
         std::function<bool()> isMain;
         std::function<void()> start;                         // begins a guided session (empty conversation)
+        std::function<void()> briefChanged;                  // the musician edited the style field: save
     };
 
     explicit CoachView (Actions a) : actions (std::move (a))
@@ -369,7 +370,31 @@ public:
         apply.onClick = [this] { actions.apply(); refresh(); };
         reject.onClick = [this] { actions.reject(); refresh(); };
         undo.onClick = [this] { actions.undo(); refresh(); };
-        for (auto* c : std::initializer_list<juce::Component*> { &log, &input, &send, &dictate, &attach, &paste, &clearFiles, &files, &apply, &reject, &undo, &status })
+        input.setMultiLine (true, true);
+        input.setReturnKeyStartsNewLine (false);   // Return sends; long text wraps and the field grows
+        input.setScrollbarsShown (true);
+        input.onTextChange = [this] { resized(); repaint(); };
+        styleLabel.setText ("Style & references", juce::dontSendNotification);
+        styleLabel.setColour (juce::Label::textColourId, juce::Colour (0xffb58cff));
+        styleLabel.setFont (juce::FontOptions (13.0f, juce::Font::bold));
+        styleEdit.setTextToShowWhenEmpty ("e.g. warm, organic, big chorus; Bon Iver \"22, A Million\"", juce::Colours::grey);
+        styleEdit.setColour (juce::TextEditor::backgroundColourId, juce::Colour (0xff221c2c));
+        styleEdit.setColour (juce::TextEditor::outlineColourId, juce::Colour (0xff4a4256));
+        styleEdit.setFont (juce::FontOptions (14.0f));
+        styleEdit.setIndents (6, 6);
+        auto storeStyle = [this]
+        {
+            auto& state = st();
+            auto* o = new juce::DynamicObject();
+            if (auto* old = state.brief.getDynamicObject())
+                for (const auto& p : old->getProperties()) o->setProperty (p.name, p.value);
+            o->setProperty ("styleAndReferences", styleEdit.getText().trim());
+            state.brief = juce::var (o);
+            if (actions.briefChanged) actions.briefChanged();
+        };
+        styleEdit.onReturnKey = [this, storeStyle] { storeStyle(); input.grabKeyboardFocus(); };
+        styleEdit.onFocusLost = storeStyle;
+        for (auto* c : std::initializer_list<juce::Component*> { &log, &input, &send, &dictate, &attach, &paste, &clearFiles, &files, &apply, &reject, &undo, &status, &styleLabel, &styleEdit })
             addAndMakeVisible (c);
         startTimerHz (4);
         refresh();
@@ -380,15 +405,23 @@ public:
         // The prompt line works like Claude's: one rounded field with + and the screenshot icon on
         // the left, the mic and a round send button on the right. Attachments show above it.
         auto r = getLocalBounds().reduced (12);
-        pill = r.removeFromBottom (44);
+        // Style & references sit at the top; the prompt field grows with what you type (up to 8 lines).
+        auto styleRow = r.removeFromTop (30);
+        styleLabel.setBounds (styleRow.removeFromLeft (130));
+        styleEdit.setBounds (styleRow);
+        r.removeFromTop (8);
+        // One line keeps the 44 px bar; each further line (about 19 px) grows it, up to 8 lines.
+        const int textH = input.isEmpty() ? 0 : juce::jlimit (0, 8 * 19, (int) std::ceil (input.getTextHeight()) - 7);
+        pill = r.removeFromBottom (juce::jmax (44, textH + 25));
         auto inside = pill.reduced (6, 6);
-        attach.setBounds (inside.removeFromLeft (32));
+        auto iconRow = [&] (juce::Rectangle<int> column) { return column.removeFromBottom (32); };
+        attach.setBounds (iconRow (inside.removeFromLeft (32)));
         inside.removeFromLeft (2);
-        paste.setBounds (inside.removeFromLeft (32));
+        paste.setBounds (iconRow (inside.removeFromLeft (32)));
         inside.removeFromLeft (6);
-        send.setBounds (inside.removeFromRight (32));
+        send.setBounds (iconRow (inside.removeFromRight (32)));
         inside.removeFromRight (4);
-        dictate.setBounds (inside.removeFromRight (32));
+        dictate.setBounds (iconRow (inside.removeFromRight (32)));
         inside.removeFromRight (6);
         input.setBounds (inside);
         const bool showFiles = ! st().pending.empty() || note.isNotEmpty();
@@ -413,6 +446,8 @@ public:
         r.removeFromBottom (8);
         log.setBounds (r);
     }
+
+    void setDraft (const juce::String& t) { input.setText (t, true); }   // for render checks
 
     void paint (juce::Graphics& g) override
     {
@@ -481,13 +516,13 @@ private:
         {
             if (l.who == "You")
             {
-                add (l.from.isEmpty() ? juce::String ("You\n") : "You  (on " + l.from + ")\n", juce::Colour (0xffb58cff), 12.0f, true);
-                add (l.text + "\n\n", juce::Colour (0xffd9c6ff), 15.0f, true);
+                add (l.from.isEmpty() ? juce::String ("You\n") : "You  (on " + l.from + ")\n", juce::Colour (0xff5aa9ff), 12.0f, true);
+                add (l.text + "\n\n", juce::Colour (0xffcfe4ff), 15.0f, true);
             }
             else if (l.who == "Coach")
             {
-                add ("Coach\n", juce::Colour (0xff7fd1b9), 12.0f, true);
-                add (l.text + "\n\n", juce::Colour (0xffe6e6e6), 14.0f, false);
+                add ("Coach\n", juce::Colour (0xff4fd18b), 12.0f, true);
+                add (l.text + "\n\n", juce::Colour (0xffd3f2df), 14.0f, false);
             }
             else if (l.who == "Plan")
             {
@@ -496,11 +531,14 @@ private:
             }
             else if (l.who == "Check")
             {
-                add ("Qualia check\n", juce::Colour (0xffffb36b), 12.0f, true);
-                add (l.text + "\n\n", juce::Colour (0xffe8d6c4), 13.5f, false);
+                add ("Qualia check\n", juce::Colour (0xffb58cff), 12.0f, true);
+                add (l.text + "\n\n", juce::Colour (0xffe2d4ff), 13.5f, false);
             }
             else
-                add (l.text + "\n\n", juce::Colour (0xff9a93a8), 13.0f, false);
+            {
+                add ("Qualia\n", juce::Colour (0xffb58cff), 12.0f, true);
+                add (l.text + "\n\n", juce::Colour (0xffd9c6ff), 13.0f, false);
+            }
         }
         log.setReadOnly (true);
         log.moveCaretToEnd();
@@ -527,6 +565,11 @@ private:
         reject.setEnabled (pending != nullptr);
         undo.setEnabled (lastApplied != nullptr);
         send.setEnabled (! st().busy);
+        if (! styleEdit.hasKeyboardFocus (true))
+        {
+            const auto saved = st().brief.getProperty ("styleAndReferences", {}).toString();
+            if (saved != styleEdit.getText()) styleEdit.setText (saved, false);
+        }
         juce::StringArray names;
         for (const auto& a : st().pending) names.add (a.name);
         const auto fileText = note.isNotEmpty() ? note : names.isEmpty() ? juce::String ("No attachments")
@@ -545,6 +588,8 @@ private:
     }
 
     bool startedHere = false;
+    juce::Label styleLabel;
+    juce::TextEditor styleEdit;
     CoachState fallback;   // shown when the project has no Qualia on Stereo Out
     CoachState& st() { auto* s = actions.state ? actions.state() : nullptr; return s != nullptr ? *s : fallback; }
     Actions actions;
