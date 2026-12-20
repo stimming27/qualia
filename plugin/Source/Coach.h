@@ -258,18 +258,48 @@ private:
 
     void timerCallback() override { refresh(); }
 
+    // Your messages: bold, in Qualia's violet, on their own line under "You". The coach's: light
+    // grey. Messages from Qualia itself (applied, undone): smaller and dimmer.
+    void rebuildLog()
+    {
+        log.setReadOnly (false);
+        log.clear();
+        auto add = [this] (const juce::String& t, juce::Colour c, float size, bool bold)
+        {
+            log.setFont (juce::FontOptions (size, bold ? juce::Font::bold : juce::Font::plain));
+            log.setColour (juce::TextEditor::textColourId, c);
+            log.insertTextAtCaret (t);
+        };
+        if (! actions.isMain())
+            add ("The coach lives in the Qualia on Stereo Out. Open that one to talk to it.\n", juce::Colours::grey, 14.0f, false);
+        for (const auto& l : state.lines)
+        {
+            if (l.who == "You")
+            {
+                add ("You\n", juce::Colour (0xffb58cff), 12.0f, true);
+                add (l.text + "\n\n", juce::Colour (0xffd9c6ff), 15.0f, true);
+            }
+            else if (l.who == "Coach")
+            {
+                add ("Coach\n", juce::Colour (0xff7fd1b9), 12.0f, true);
+                add (l.text + "\n\n", juce::Colour (0xffe6e6e6), 14.0f, false);
+            }
+            else
+                add (l.text + "\n\n", juce::Colour (0xff9a93a8), 13.0f, false);
+        }
+        log.setReadOnly (true);
+        log.moveCaretToEnd();
+    }
+
     void refresh()
     {
-        juce::String text;
-        if (! actions.isMain())
-            text << "The coach lives in the Qualia on Stereo Out. Open that one to talk to it.\n";
-        for (const auto& l : state.lines)
-            text << l.who << ": " << l.text << "\n\n";
+        juce::String text;   // only to notice a change
+        for (const auto& l : state.lines) text << l.who << l.text;
+        text << (actions.isMain() ? "m" : "t");
         if (text != shown)
         {
             shown = text;
-            log.setText (text, false);
-            log.moveCaretToEnd();
+            rebuildLog();
         }
         const ChangeSet* pending = nullptr;
         const ChangeSet* lastApplied = nullptr;
