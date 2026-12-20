@@ -183,8 +183,16 @@ public:
         {
             const auto oldId = [this] { const juce::ScopedLock sl (session->lock); return member.id; }();
             {
+                // A copied plug-in (Option-drag, copy and paste, channel strip settings) carries the
+                // same saved id. Keep the saved id only if no other instance already uses it.
                 const juce::ScopedLock sl (session->lock);
-                member.id = xml->getStringAttribute ("id", member.id);
+                const auto saved = xml->getStringAttribute ("id", member.id);
+                const bool taken = std::any_of (session->members.begin(), session->members.end(),
+                                                [&] (const Member* m) { return m != &member && m->id == saved; });
+                if (! taken)
+                    member.id = saved;
+                else
+                    ++duplicateIds;
             }
             if (oldId != member.id)
                 reportFolder().getChildFile ("instances").getChildFile (oldId + ".json").deleteFile();
@@ -248,7 +256,7 @@ public:
     std::atomic<double> bpm { 0 }, loopStart { 0 }, loopEnd { 0 }, rate { 0 };
     std::atomic<int> lastBlock { 0 }, maxBlock { 0 };
     std::atomic<int64_t> keyReady { 0 }, keyLate { 0 }, keyStale { 0 }, keyChecks { 0 }, keyMaxLate { 0 }, keyMaxLead { 0 };
-    std::atomic<int> nameUpdates { 0 }, pluginChanges { 0 }, saves { 0 };
+    std::atomic<int> nameUpdates { 0 }, pluginChanges { 0 }, saves { 0 }, duplicateIds { 0 };
 
 private:
     // Would a key published by each other track already cover this block? Compares the host
@@ -345,6 +353,7 @@ private:
         o->setProperty ("restoredTrackName", v.restoredTrackName);
         o->setProperty ("nameUpdates", nameUpdates.load());
         o->setProperty ("saves", saves.load());
+        o->setProperty ("copiedFromAnotherInstance", duplicateIds.load() > 0);
         o->setProperty ("gainDb", std::round ((double) gain->get() * 1000.0) / 1000.0);
         o->setProperty ("pluginGainChanges", pluginChanges.load());
         o->setProperty ("sampleRate", rate.load());
