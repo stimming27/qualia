@@ -10,6 +10,7 @@
 #include "Params.h"
 #include "MixAnalysis.h"
 #include "Coach.h"
+#include <BinaryData.h>
 
 using namespace qualia;
 
@@ -1214,14 +1215,50 @@ public:
         tabs.addTab ("Session", juce::Colour (0xff17131f), &session, false);
         tabs.addTab ("Coach", juce::Colour (0xff17131f), &coachView, false);
         addAndMakeVisible (tabs);
+        wordmark = juce::ImageCache::getFromMemory (BinaryData::wordmark_png, BinaryData::wordmark_pngSize);
         setResizable (true, true);
         setResizeLimits (480, 420, 1200, 1400);
-        setSize (600, 640);
+        setSize (600, 704);
+        // For checking the look without a DAW: QUALIA_SNAPSHOT=/path/prefix saves each tab as a PNG.
+        if (auto* path = std::getenv ("QUALIA_SNAPSHOT"))
+        {
+            const juce::String prefix (path);
+            juce::Component::SafePointer<Editor> self (this);
+            juce::Timer::callAfterDelay (400, [self, prefix]
+            {
+                if (self == nullptr) return;
+                for (int t = 0; t < self->tabs.getNumTabs(); ++t)
+                {
+                    self->tabs.setCurrentTabIndex (t);
+                    juce::PNGImageFormat png;
+                    juce::FileOutputStream out (juce::File (prefix + "-" + juce::String (t) + ".png"));
+                    if (out.openedOk()) { out.setPosition (0); out.truncate(); png.writeImageToStream (self->createComponentSnapshot (self->getLocalBounds(), true, 2.0f), out); }
+                }
+                self->tabs.setCurrentTabIndex (0);
+            });
+        }
     }
 
-    void resized() override { tabs.setBounds (getLocalBounds()); }
+    // Header: the QUALIA wordmark on the window's dark background, tabs below it.
+    static constexpr int headerHeight = 64;
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xff0d0a12));
+        if (wordmark.isValid())
+        {
+            auto area = getLocalBounds().removeFromTop (headerHeight).reduced (16, 10).toFloat();
+            g.drawImage (wordmark, area, juce::RectanglePlacement::xLeft | juce::RectanglePlacement::yMid
+                                           | juce::RectanglePlacement::onlyReduceInSize);
+        }
+        g.setColour (juce::Colour (0xff9900ff).withAlpha (0.5f));
+        g.fillRect (0, headerHeight - 1, getWidth(), 1);
+    }
+
+    void resized() override { tabs.setBounds (getLocalBounds().withTrimmedTop (headerHeight)); }
 
 private:
+    juce::Image wordmark;
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
     ControlsView controls;
     SessionView session;

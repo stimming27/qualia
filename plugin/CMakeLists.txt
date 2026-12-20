@@ -22,8 +22,9 @@ target_sources(Qualia PRIVATE Source/Plugin.cpp Source/Dictation.mm)
 target_include_directories(Qualia PRIVATE Source)
 target_compile_definitions(Qualia PUBLIC
   JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+juce_add_binary_data(QualiaResources SOURCES Resources/wordmark.png)
 target_link_libraries(Qualia
-  PRIVATE juce::juce_audio_utils
+  PRIVATE juce::juce_audio_utils QualiaResources
   PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 
 # Plain C++ checks for the measurement and capture code; no JUCE needed.
