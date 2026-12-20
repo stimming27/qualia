@@ -11,6 +11,11 @@ Read `docs/PRODUCT.md` for the current decisions. The Word document is historica
 - There is no build step. The editable source is in `dist/`. Keep that folder tracked. The static HTML also opens directly.
 - Before finishing a UI change, exercise the affected path at desktop and phone widths. Verify actual interactions and report what you ran. Use the smoke flow in README.md.
 
+## Native plug-in
+
+- `plugin/` holds the JUCE Audio Unit spike for Logic Pro (one instance per track plus Stereo Out). Read `plugin/README.md`. Build, check and install with `plugin/build.sh`; the toolchain and build output live outside the repository in `~/Desktop/Qualia/`.
+- Keep `plugin/Source/Measure.h` in step with `dist/measure.js`. Audio-thread code must not allocate, lock or touch files.
+
 ## Code map
 
 - `dist/index.html` contains the shell, shared controls, base styles and script tags. `dist/studio.css` adds layout and control styles.
