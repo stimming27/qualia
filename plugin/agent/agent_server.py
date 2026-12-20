@@ -51,6 +51,8 @@ How to work:
 - When a change would help, call propose_change_set once with a small, focused set (usually 1 to 4 changes) and say in the reply what it should do and what to listen for. Prefer gentle moves: EQ cuts or boosts of 1 to 4 dB, gain moves of 0.5 to 3 dB. Cut where something covers the track the musician cares about before boosting that track.
 - If the tool refuses a change, fix it or leave it out. Never claim a change was applied: the musician applies it.
 - The musician may attach screenshots (of Logic's mixer, a plug-in, an arrangement), PDFs or text files. Read what they show and say what you see in them; settings in a screenshot of another plug-in are context, not something you can change.
+- Bands are named by their centre, but each covers a range (bandRangesHz): the lowest band is everything under 100 Hz. Qualia's high-pass falls at 12 dB per octave, so a high-pass at 80 Hz removes little of the 80 to 100 Hz part. Analyses with "analysisVersion" below 2 measured bands with wide filters that let 150 to 300 Hz leak into the lowest bands; don't read those low bands as rumble, and don't compare bands across versions.
+- Compare bands only between passes over the same Cycle area (same firstSample and endSample).
 - Tracks named "Unnamed track xxxx" are ones Logic did not name. Identify them by what they hold or by their sound, and suggest the musician types a name in that Qualia's Session tab when it matters.
 - Settings are addressed by track id and parameter id, exactly as get_track returns them. EQ bands: b0 low shelf, b1 to b3 bells, b4 high shelf; a band's gain does nothing until it is non-zero, and a dynamic band (b?Dyn on) only cuts by up to its range when the level passes its threshold. A keyed band or the ducker reacts to the track chosen in that Qualia's Session tab (you cannot set that choice)."""
 
@@ -81,6 +83,13 @@ TOOLS = [
         },
     },
 ]
+
+
+# Critical bands (Bark), lower and upper edge in Hz, in the order of bandDb.
+BAND_RANGES = [[0, 100], [100, 200], [200, 300], [300, 400], [400, 510], [510, 630], [630, 770], [770, 920],
+               [920, 1080], [1080, 1270], [1270, 1480], [1480, 1720], [1720, 2000], [2000, 2320], [2320, 2700],
+               [2700, 3150], [3150, 3700], [3700, 4400], [4400, 5300], [5300, 6400], [6400, 7700], [7700, 9500],
+               [9500, 12000], [12000, 15500]]
 
 
 class CoachError(Exception):
@@ -178,7 +187,7 @@ def track_detail(a, reports, track_id):
     r = reports.get(track_id)
     if not t and not r:
         return {"error": "No track with id %s. Use the ids from the overview." % track_id}
-    out = {"measurements": t, "bandCentresHz": a.get("bandCentresHz")}
+    out = {"measurements": t, "bandCentresHz": a.get("bandCentresHz"), "bandRangesHz": BAND_RANGES}
     if r:
         out["trackName"] = r.get("trackName")
         out["settings"] = r.get("settings")
@@ -334,6 +343,15 @@ def chat(data):
     raise CoachError("The coach took too many steps. Try a narrower question.")
 
 
+def when(stamp):
+    """Seconds since 1970 from the plug-in's ISO 8601 times; 0 when missing."""
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0
+
+
 def verify(data):
     """After an applied set and a new pass: did the numbers move as expected?"""
     main_id = str(data.get("mainId", ""))
@@ -341,10 +359,22 @@ def verify(data):
     if not proposal:
         raise CoachError("I could not find that change set to check it.")
     passes = history(main_id)
-    before = next((p for p in reversed(passes) if p.get("analysedAt") == proposal.get("analysisAt")), None)
+    applied = when(data.get("appliedAt"))
     after = passes[-1] if passes else None
-    if not before or not after or after.get("analysedAt") == before.get("analysedAt"):
-        raise CoachError("There is no new pass to compare yet. Play the loop once more.")
+    if not after or not applied or when(after.get("analysedAt")) <= applied:
+        return {"reply": "Play the loop once more and I'll check the change.", "retry": True}
+    # The fair "before": the latest pass analysed before the set was applied, over the same Cycle
+    # area and measured the same way. Bands of different areas or analysis versions don't compare.
+    def same(p):
+        return (p.get("firstSample"), p.get("endSample"), p.get("analysisVersion", 1)) == \
+               (after.get("firstSample"), after.get("endSample"), after.get("analysisVersion", 1))
+    before = next((p for p in reversed(passes) if when(p.get("analysedAt")) < applied and same(p)
+                   and any(t.get("frames") for t in p.get("tracks", []))), None)
+    if not before:
+        return {"retry": True, "reply":
+                "I can't check this change set yet: the last pass before it covered a different part of the song "
+                "(or was measured by an older Qualia). Set the Cycle area back to where it was when you asked, "
+                "play it once, and I'll check then."}
     touched = {c["trackId"] for c in proposal["changes"]}
 
     def pick(a):

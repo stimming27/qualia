@@ -103,6 +103,15 @@ int main()
         expect (best == 8 && std::fabs (s.bandDb[8] + 6.0) < 1.0, "bands: a 1 kHz sine at -6 dB lands in the 1 kHz band at about -6 dB", s.bandDb[8]);
         expect (s.bandDb[3] < s.bandDb[8] - 15, "bands: the 350 Hz band is at least 15 dB lower");
     }
+    // Low bands stay apart: a 250 Hz voice body must not show up as energy below 100 Hz
+    // (the old band-pass filters read it only about 8 dB lower there).
+    {
+        const auto s = summarize ("t", "body", false, analyse (sine (1, 2, 250, -6)));
+        expect (s.bandDb[0] < s.bandDb[2] - 40, "bands: a 250 Hz sine leaves the lowest band (under 100 Hz) at least 40 dB lower", s.bandDb[2] - s.bandDb[0]);
+        expect (s.bandDb[1] < s.bandDb[2] - 30, "bands: and the 150 Hz band at least 30 dB lower", s.bandDb[2] - s.bandDb[1]);
+        const auto low = summarize ("t", "rumble", false, analyse (sine (1, 2, 60, -6)));
+        expect (std::fabs (low.bandDb[0] + 6.0) < 1.0, "bands: a 60 Hz sine reads about -6 dB in the lowest band", low.bandDb[0]);
+    }
     // Frame alignment: two tracks with different block sizes produce the same frame numbers.
     {
         const auto sig = sine (2, 2, 440, -12);

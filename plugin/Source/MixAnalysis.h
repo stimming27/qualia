@@ -15,6 +15,7 @@ struct PassAnalysis
     int64_t firstSample = 0, endSample = 0;
     double sampleRate = 0;
     bool offline = false;
+    int version = analysis::analysisVersion;      // how bands were measured; restored analyses keep theirs
     juce::String analysedAt;
     std::vector<analysis::TrackSummary> tracks;   // includes the mix (main)
     std::vector<analysis::Conflict> conflicts;
@@ -47,7 +48,7 @@ inline juce::var toVar (const PassAnalysis& a)
 {
     using namespace analysis;
     auto* o = new juce::DynamicObject();
-    o->setProperty ("analysisVersion", analysisVersion);
+    o->setProperty ("analysisVersion", a.version);
     o->setProperty ("firstSample", (juce::int64) a.firstSample);
     o->setProperty ("endSample", (juce::int64) a.endSample);
     o->setProperty ("sampleRate", a.sampleRate);
@@ -143,12 +144,15 @@ inline juce::var toVar (const PassAnalysis& a)
 // Reads back what comparisons need (summaries and contributions), for a reopened project.
 inline PassAnalysis fromVar (const juce::var& v)
 {
+    using namespace analysis;
     PassAnalysis a;
     a.firstSample = (juce::int64) v.getProperty ("firstSample", 0);
     a.endSample = (juce::int64) v.getProperty ("endSample", 0);
     a.sampleRate = (double) v.getProperty ("sampleRate", 0.0);
     a.offline = (bool) v.getProperty ("offline", false);
     a.analysedAt = v.getProperty ("analysedAt", {}).toString();
+    a.version = (int) v.getProperty ("analysisVersion", 1);
+    a.contributionFitError = get (v, "contributionFitError", 0);
     if (auto* arr = v.getProperty ("tracks", {}).getArray())
         for (const auto& x : *arr)
         {
@@ -156,6 +160,17 @@ inline PassAnalysis fromVar (const juce::var& v)
             t.id = str (x, "id"); t.name = str (x, "name"); t.main = (bool) x.getProperty ("main", false);
             t.loud.integrated = get (x, "integratedLufs"); t.loud.range = get (x, "loudnessRangeLu", 0);
             t.truePeakDb = get (x, "truePeakDb"); t.samplePeakDb = get (x, "samplePeakDb");
+            // Everything else too: the coach compares bands and levels with this pass after a reopen.
+            t.frames = (int) x.getProperty ("frames", 0); t.activeFrames = (int) x.getProperty ("activeFrames", 0);
+            t.loud.maxShortTerm = get (x, "maxShortTermLufs"); t.loud.maxMomentary = get (x, "maxMomentaryLufs");
+            t.rmsDb = get (x, "rmsDb"); t.crestDb = get (x, "crestDb", 0);
+            t.correlation = get (x, "correlation", 1); t.sideToMidDb = get (x, "sideToMidDb");
+            t.sibilanceDb = get (x, "sibilanceDb");
+            t.bus = (bool) x.getProperty ("bus", false);
+            if (auto* hs = x.getProperty ("holds", {}).getArray())
+                for (const auto& h : *hs) t.holds.push_back (h.toString().toStdString());
+            if (auto* bd = x.getProperty ("bandDb", {}).getArray())
+                for (int b = 0; b < numBands && b < bd->size(); ++b) t.bandDb[b] = (double) (*bd)[b];
             a.tracks.push_back (t);
         }
     if (auto* arr = v.getProperty ("conflicts", {}).getArray())

@@ -24,7 +24,7 @@
 namespace qualia::analysis
 {
 
-constexpr int analysisVersion = 1;
+constexpr int analysisVersion = 2;   // 2: bands from an FFT per frame (sharp edges) instead of wide band-pass filters
 constexpr int numBands = 24;
 
 // Critical-band (Bark) centres and widths in Hz.
@@ -32,6 +32,10 @@ constexpr double bandCentre[numBands] = { 50, 150, 250, 350, 450, 570, 700, 840,
                                           1850, 2150, 2500, 2900, 3400, 4000, 4800, 5800, 7000, 8500, 10500, 13500 };
 constexpr double bandWidth[numBands] = { 100, 100, 100, 100, 110, 120, 140, 150, 160, 190, 210, 240,
                                          280, 320, 380, 450, 550, 700, 900, 1100, 1300, 1800, 2500, 3500 };
+
+// Band edges in Hz (Bark scale): band b covers [bandEdge[b], bandEdge[b + 1]).
+constexpr double bandEdge[numBands + 1] = { 0, 100, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480, 1720,
+                                            2000, 2320, 2700, 3150, 3700, 4400, 5300, 6400, 7700, 9500, 12000, 15500 };
 
 inline double powerDb (double p) { return p > 1e-20 ? 10.0 * std::log10 (p) : -200.0; }
 
@@ -71,6 +75,46 @@ inline Biquad bandPass (double fc, double q, double fs)
     const double w = 2.0 * M_PI * fc / fs, alpha = std::sin (w) / (2.0 * q), a0 = 1.0 + alpha;
     return { alpha / a0, 0.0, -alpha / a0, -2.0 * std::cos (w) / a0, (1.0 - alpha) / a0 };
 }
+
+//==============================================================================
+// In-place radix-2 complex FFT; size a power of two, tables built once in prepare().
+class Fft
+{
+public:
+    void prepare (int size)
+    {
+        n = size;
+        cosT.resize ((size_t) n / 2); sinT.resize ((size_t) n / 2); rev.resize ((size_t) n);
+        for (int i = 0; i < n / 2; ++i) { cosT[(size_t) i] = std::cos (2.0 * M_PI * i / n); sinT[(size_t) i] = -std::sin (2.0 * M_PI * i / n); }
+        int bits = 0; while ((1 << bits) < n) ++bits;
+        for (int i = 0; i < n; ++i) { int r = 0; for (int b = 0; b < bits; ++b) if (i & (1 << b)) r |= 1 << (bits - 1 - b); rev[(size_t) i] = r; }
+    }
+    int size() const { return n; }
+
+    void run (double* re, double* im) const
+    {
+        for (int i = 0; i < n; ++i)
+            if (i < rev[(size_t) i]) { std::swap (re[i], re[rev[(size_t) i]]); std::swap (im[i], im[rev[(size_t) i]]); }
+        for (int len = 2; len <= n; len <<= 1)
+        {
+            const int half = len / 2, step = n / len;
+            for (int i = 0; i < n; i += len)
+                for (int j = 0; j < half; ++j)
+                {
+                    const double c = cosT[(size_t) (j * step)], s = sinT[(size_t) (j * step)];
+                    const int a = i + j, b = a + half;
+                    const double tr = re[b] * c - im[b] * s, ti = re[b] * s + im[b] * c;
+                    re[b] = re[a] - tr; im[b] = im[a] - ti;
+                    re[a] += tr; im[a] += ti;
+                }
+        }
+    }
+
+private:
+    int n = 0;
+    std::vector<double> cosT, sinT;
+    std::vector<int> rev;
+};
 
 //==============================================================================
 // 4x oversampling interpolator for true peak: windowed-sinc polyphase FIR, 12 taps per phase.
@@ -151,8 +195,19 @@ public:
         channels = std::clamp (numChannels, 1, 2);
         frameLength = (int64_t) std::llround (0.1 * fs);
         for (int c = 0; c < 2; ++c) { kWeighting (fs, kShelf[c], kHigh[c]); truePeak[c].prepare(); }
-        for (int b = 0; b < numBands; ++b)
-            bands[b] = bandPass (bandCentre[b], bandCentre[b] / bandWidth[b], fs);
+        // Bands: each frame's mono signal goes through a Hann-windowed FFT and the bins are summed
+        // between the band edges. Sharp edges matter: wide band-pass
+        // filters let 150 to 300 Hz leak into the lowest band, which then hid what a high-pass did.
+        int size = 1; while (size < frameLength) size <<= 1;
+        fft.prepare (size);
+        monoBuf.assign ((size_t) size, 0.0); re.assign ((size_t) size, 0.0); im.assign ((size_t) size, 0.0);
+        binBand.assign ((size_t) size / 2, -1);
+        for (int k = 1; k < size / 2; ++k)
+        {
+            const double f = k * fs / size;
+            for (int b = 0; b < numBands; ++b)
+                if (f >= bandEdge[b] && f < bandEdge[b + 1]) { binBand[(size_t) k] = b; break; }
+        }
         haveFrame = false;
         expected = INT64_MIN;
     }
@@ -192,11 +247,7 @@ public:
                 current.truePeak = std::max (current.truePeak, truePeak[1].push (r));
             }
             const double mono = channels > 1 ? 0.5 * (l + r) : l;
-            for (int b = 0; b < numBands; ++b)
-            {
-                const double y = bands[b].process (mono);
-                current.band[b] += y * y;
-            }
+            if (current.samples < (int64_t) monoBuf.size()) monoBuf[(size_t) current.samples] = mono;
             current.sumL2 += l * l; current.sumR2 += r * r; current.sumLR += l * r;
             if (pos % Frame::subStep == 0)
             {
@@ -219,16 +270,40 @@ private:
         {
             const double n = current.samples;
             for (auto& e : current.kEnergy) e /= n;
-            for (auto& e : current.band) e = e / n * 2.0;   // a sine at the band centre reads its own power x2 = amplitude^2
+            bandsFromSpectrum();
             out.push_back (current);
         }
         haveFrame = false;
     }
 
+    // A sine inside a band reads amplitude^2 there (its mean square x2), as the earlier filters did.
+    void bandsFromSpectrum()
+    {
+        const int size = fft.size(), count = (int) std::min<int64_t> (current.samples, size);
+        double windowPower = 0;
+        for (int i = 0; i < size; ++i)
+        {
+            const double w = i < count ? 0.5 - 0.5 * std::cos (2.0 * M_PI * (i + 0.5) / count) : 0.0;
+            re[(size_t) i] = i < count ? monoBuf[(size_t) i] * w : 0.0;
+            im[(size_t) i] = 0.0;
+            windowPower += w * w;
+        }
+        for (auto& e : current.band) e = 0;
+        if (windowPower <= 0) return;
+        fft.run (re.data(), im.data());
+        const double scale = 4.0 / (size * windowPower);
+        for (int k = 1; k < size / 2; ++k)
+            if (const int b = binBand[(size_t) k]; b >= 0)
+                current.band[b] += (re[(size_t) k] * re[(size_t) k] + im[(size_t) k] * im[(size_t) k]) * scale;
+    }
+
     double fs = 48000;
     int channels = 2;
     int64_t frameLength = 4800, expected = INT64_MIN;
-    Biquad kShelf[2], kHigh[2], bands[numBands];
+    Biquad kShelf[2], kHigh[2];
+    Fft fft;
+    std::vector<double> monoBuf, re, im;
+    std::vector<int> binBand;
     TruePeak truePeak[2];
     Frame current;
     bool haveFrame = false;
@@ -568,27 +643,42 @@ inline std::vector<double> nnls (const std::vector<std::vector<double>>& A, size
 inline std::vector<double> fitGains (const std::vector<const TrackFrames*>& cols, const TrackFrames& target,
                                      int64_t from, int64_t to, double* fitError = nullptr)
 {
+    // Band energies are summed over groups of frames before each row is formed: one 100 ms band of
+    // one frame is a noisy estimate (the tracks' cross terms), and noisy rows bias the gains low.
+    constexpr int group = 5;
     const size_t m = cols.size();
     std::vector<std::vector<double>> A;
     std::vector<size_t> cursor (m, 0);
+    std::vector<std::array<double, numBands>> src (m);
+    std::array<double, numBands> tgt {};
+    int inGroup = 0;
+    auto flush = [&]
+    {
+        for (int k = 0; k < numBands; ++k)
+        {
+            if (tgt[(size_t) k] < 1e-9 * inGroup) continue;
+            std::vector<double> r (m, 0.0);
+            for (size_t c = 0; c < m; ++c) r[c] = src[c][(size_t) k] / tgt[(size_t) k];
+            A.push_back (std::move (r));
+        }
+        for (auto& a : src) a.fill (0.0);
+        tgt.fill (0.0);
+        inGroup = 0;
+    };
     for (const auto& ft : target.frames)
     {
         if (ft.index < from || ft.index > to || ! active (ft)) continue;
-        std::vector<const Frame*> row (m, nullptr);
         for (size_t c = 0; c < m; ++c)
         {
             auto& fr = cols[c]->frames;
             while (cursor[c] < fr.size() && fr[cursor[c]].index < ft.index) ++cursor[c];
-            if (cursor[c] < fr.size() && fr[cursor[c]].index == ft.index) row[c] = &fr[cursor[c]];
+            if (cursor[c] < fr.size() && fr[cursor[c]].index == ft.index)
+                for (int k = 0; k < numBands; ++k) src[c][(size_t) k] += fr[cursor[c]].band[k];
         }
-        for (int k = 0; k < numBands; ++k)
-        {
-            if (ft.band[k] < 1e-9) continue;
-            std::vector<double> r (m, 0.0);
-            for (size_t c = 0; c < m; ++c) if (row[c]) r[c] = row[c]->band[k] / ft.band[k];
-            A.push_back (std::move (r));
-        }
+        for (int k = 0; k < numBands; ++k) tgt[(size_t) k] += ft.band[k];
+        if (++inGroup == group) flush();
     }
+    if (inGroup > 0) flush();
     return nnls (A, m, fitError);
 }
 

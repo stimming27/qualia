@@ -79,7 +79,7 @@ struct ChangeSet
     std::vector<CoachChange> changes;
     enum class State { proposed, applied, undone, rejected } state = State::proposed;
     juce::String appliedAt;
-    bool verified = false;
+    bool verified = false, retryNoted = false;
 };
 
 // Message-thread state plus one background request at a time.

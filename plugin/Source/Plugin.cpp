@@ -574,8 +574,8 @@ private:
         file.replaceWithText (latestAnalysisJson);
         juce::Array<juce::var> history;   // every analysis kept, oldest first
         for (const auto& kept : analyses) history.add (json::toVar (kept));
-        coachVerifyIfDue();
         file.getSiblingFile (member.id + "-history.json").replaceWithText (juce::JSON::toString (juce::var (history)));
+        coachVerifyIfDue();   // after the history is on disk: the coach service reads it
     }
 
 public:
@@ -710,9 +710,15 @@ public:
                 body->setProperty ("changeSetId", set.id);
                 body->setProperty ("appliedAt", set.appliedAt);
                 body->setProperty ("mainId", member.id);
-                coach.post ("/api/qualia/verify", juce::var (body), [this] (const juce::var& reply, const juce::String& error)
+                const auto id = set.id;
+                coach.post ("/api/qualia/verify", juce::var (body), [this, id] (const juce::var& reply, const juce::String& error)
                 {
-                    coach.lines.push_back ({ "Coach", error.isNotEmpty() ? error : reply.getProperty ("reply", {}).toString() });
+                    // "retry": no fair comparison yet (e.g. the Cycle area changed); try after the next pass,
+                    // and say why only once.
+                    const bool retry = error.isEmpty() && (bool) reply.getProperty ("retry", false);
+                    for (auto& s : coach.sets)
+                        if (s.id == id && retry) { s.verified = false; if (s.retryNoted) return; s.retryNoted = true; }
+                    coach.lines.push_back ({ retry ? "Qualia" : "Coach", error.isNotEmpty() ? error : reply.getProperty ("reply", {}).toString() });
                 });
                 return;
             }
