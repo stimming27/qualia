@@ -79,6 +79,10 @@ inline juce::var toVar (const PassAnalysis& a)
         x->setProperty ("correlation", num (t.correlation, 1000.0));
         x->setProperty ("sideToMidDb", num (t.sideToMidDb));
         x->setProperty ("sibilanceDb", num (t.sibilanceDb));
+        x->setProperty ("bus", t.bus);
+        juce::Array<juce::var> holds;
+        for (const auto& h : t.holds) holds.add (juce::String (h));
+        x->setProperty ("holds", holds);
         juce::Array<juce::var> bd;
         for (int b = 0; b < numBands; ++b) bd.add (num (t.bandDb[b], 10.0));
         x->setProperty ("bandDb", bd);

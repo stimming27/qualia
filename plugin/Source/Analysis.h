@@ -130,6 +130,12 @@ struct Frame
     double peak = 0, truePeak = 0;
     double band[numBands] {};     // mean square per critical band, mono sum
     double sumL2 = 0, sumR2 = 0, sumLR = 0;   // for correlation and width
+    // The mono signal at every 48th host sample (no filter). Products of two tracks' samples at the
+    // same host positions estimate how much of one track's waveform is inside another, which tells
+    // a bus or summing stack from the tracks it holds.
+    static constexpr int subStep = 48, subMax = 128;
+    float sub[subMax] {};
+    int subCount = 0;
 
     double meanSquare (int ch) const { return samples > 0 ? kEnergy[ch] : 0; }
 };
@@ -190,6 +196,11 @@ public:
                 current.band[b] += y * y;
             }
             current.sumL2 += l * l; current.sumR2 += r * r; current.sumLR += l * r;
+            if (pos % Frame::subStep == 0)
+            {
+                const int k = (int) ((pos - index * frameLength) / Frame::subStep);
+                if (k >= 0 && k < Frame::subMax) { current.sub[k] = (float) mono; current.subCount = std::max (current.subCount, k + 1); }
+            }
             ++current.samples;
         }
         expected = start + n;
@@ -285,6 +296,8 @@ struct TrackSummary
     double bandDb[numBands] {};      // average power per band over active frames
     double correlation = 1, sideToMidDb = -200;
     double sibilanceDb = -200;       // 5 to 9 kHz relative to the whole band sum
+    bool bus = false;                // holds other tracks (summing stack, bus, or a return fed by sends)
+    std::vector<std::string> holds;  // ids
 };
 
 // A frame counts as active when its K-weighted level is above -60 LUFS.
@@ -334,7 +347,70 @@ struct TrackFrames
     std::string id, name;
     bool main = false;
     std::vector<Frame> frames;   // sorted by index
+    bool bus = false;            // holds the waveform of at least one other track (set by findBuses)
+    std::vector<std::string> holds;   // ids of the tracks it holds
 };
+
+// How much of track a's waveform is in track b: correlation of the sub-sampled signals.
+inline double waveformCorrelation (const TrackFrames& a, const TrackFrames& b, double* gain = nullptr)
+{
+    double ab = 0, aa = 0, bb = 0;
+    size_t j = 0;
+    for (const auto& fa : a.frames)
+    {
+        while (j < b.frames.size() && b.frames[j].index < fa.index) ++j;
+        if (j >= b.frames.size()) break;
+        const auto& fb = b.frames[j];
+        if (fb.index != fa.index) continue;
+        const int n = std::min (fa.subCount, fb.subCount);
+        for (int k = 0; k < n; ++k) { ab += (double) fa.sub[k] * fb.sub[k]; aa += (double) fa.sub[k] * fa.sub[k]; bb += (double) fb.sub[k] * fb.sub[k]; }
+    }
+    if (gain) *gain = aa > 0 ? ab / aa : 0;
+    return aa > 0 && bb > 0 ? ab / std::sqrt (aa * bb) : 0;
+}
+
+// Marks tracks that hold other tracks (summing stacks, buses, and sends to reverb returns). In a
+// bus, a track it holds keeps its waveform, so the correlation is about the track's share of the
+// bus amplitude; two separate takes of the same part correlate near zero. Logic's mix (main) is left out.
+inline void findBuses (std::vector<TrackFrames>& tracks, double threshold = 0.08)
+{
+    for (auto& b : tracks)
+    {
+        if (b.main) continue;
+        b.bus = false; b.holds.clear();
+        double bEnergy = 0;
+        for (const auto& f : b.frames) bEnergy += f.sumL2 + f.sumR2;
+        for (const auto& a : tracks)
+        {
+            if (&a == &b || a.main) continue;
+            double aEnergy = 0;
+            for (const auto& f : a.frames) aEnergy += f.sumL2 + f.sumR2;
+            double g = 0;
+            const double rho = waveformCorrelation (a, b, &g);
+            // b holds a: strongly correlated and b carries at least as much energy as a's part in it.
+            if (rho > threshold && g > 0 && bEnergy >= aEnergy * g * g * 0.9)
+                b.holds.push_back (a.id);
+        }
+        b.bus = ! b.holds.empty();
+    }
+    // Correlation alone cannot tell which of two tracks holds the other. When both appear to,
+    // the one holding more tracks is the bus (a stack holds several takes that do not correlate
+    // with each other); with a tie, the one with more energy. Decide every pair first, then remove.
+    std::vector<std::pair<TrackFrames*, std::string>> drop;
+    auto holdsId = [] (const TrackFrames& x, const std::string& id) { return std::find (x.holds.begin(), x.holds.end(), id) != x.holds.end(); };
+    auto energy = [] (const TrackFrames& x) { double e = 0; for (const auto& f : x.frames) e += f.sumL2 + f.sumR2; return e; };
+    for (size_t i = 0; i < tracks.size(); ++i)
+        for (size_t j = i + 1; j < tracks.size(); ++j)
+        {
+            auto& a = tracks[i]; auto& b = tracks[j];
+            if (! holdsId (a, b.id) || ! holdsId (b, a.id)) continue;
+            const bool aKeeps = a.holds.size() != b.holds.size() ? a.holds.size() > b.holds.size() : energy (a) >= energy (b);
+            if (aKeeps) drop.push_back ({ &b, a.id }); else drop.push_back ({ &a, b.id });
+        }
+    for (auto& [t, id] : drop)
+        t->holds.erase (std::remove (t->holds.begin(), t->holds.end(), id), t->holds.end());
+    for (auto& t : tracks) t.bus = ! t.main && ! t.holds.empty();
+}
 
 struct Conflict
 {
@@ -354,10 +430,10 @@ inline std::vector<Conflict> findConflicts (const std::vector<TrackFrames>& trac
     const size_t n = tracks.size();
     for (size_t a = 0; a < n; ++a)
     {
-        if (tracks[a].main) continue;
+        if (tracks[a].main || tracks[a].bus) continue;   // conflicts are between the tracks themselves
         for (size_t b = 0; b < n; ++b)
         {
-            if (a == b || tracks[b].main) continue;
+            if (a == b || tracks[b].main || tracks[b].bus) continue;
             const auto& A = tracks[a].frames;
             const auto& B = tracks[b].frames;
             // Per band: active frames of A, masked frames, total excess, frame span.
@@ -442,7 +518,7 @@ inline std::vector<Contribution> estimateContributions (const std::vector<TrackF
                                                         double* fitError = nullptr)
 {
     std::vector<const TrackFrames*> cols;
-    for (const auto& t : tracks) if (! t.main) cols.push_back (&t);
+    for (const auto& t : tracks) if (! t.main && ! t.bus) cols.push_back (&t);   // buses would count their tracks twice
     const size_t m = cols.size();
     std::vector<Contribution> result;
     if (m == 0 || mix.frames.empty()) return result;

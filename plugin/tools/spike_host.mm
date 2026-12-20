@@ -51,14 +51,16 @@ static OSStatus transport1 (void* u, Boolean* p, Boolean* c, Float64* s, Boolean
     return transport2 (u, p, nullptr, c, s, cy, cs, ce);
 }
 
-// Input: a 1 kHz sine at amplitude 0.5 (track) on both channels.
-static OSStatus input (void*, AudioUnitRenderActionFlags*, const AudioTimeStamp* ts, UInt32, UInt32 frames, AudioBufferList* io)
+// Input: a 1 kHz sine at amplitude 0.5 (track) on both channels. Stereo Out hears it through a
+// stand-in fader (mixGain), so a fader move is invisible to the track's own instance.
+static float mixGain = 1.0f;
+static OSStatus input (void* refCon, AudioUnitRenderActionFlags*, const AudioTimeStamp* ts, UInt32, UInt32 frames, AudioBufferList* io)
 {
     for (UInt32 b = 0; b < io->mNumberBuffers; ++b)
     {
         auto* d = (float*) io->mBuffers[b].mData;
         for (UInt32 i = 0; i < frames; ++i)
-            d[i] = 0.5f * (float) std::sin (2.0 * M_PI * 1000.0 * (ts->mSampleTime + i) / rate);
+            d[i] = (refCon != nullptr ? *(float*) refCon : 1.0f) * 0.5f * (float) std::sin (2.0 * M_PI * 1000.0 * (ts->mSampleTime + i) / rate);
     }
     return noErr;
 }
@@ -87,7 +89,7 @@ static AudioUnit open (const char* name, CFPropertyListRef state = nullptr)
     cb.transportStateProc2 = transport2;
     AudioUnitSetProperty (u, kAudioUnitProperty_HostCallbacks, kAudioUnitScope_Global, 0, &cb, sizeof cb);
 
-    AURenderCallbackStruct in { input, nullptr };
+    AURenderCallbackStruct in { input, std::strcmp (name, "Stereo Out") == 0 ? &mixGain : nullptr };
     AudioUnitSetProperty (u, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &in, sizeof in);
 
     if (state)
@@ -149,7 +151,38 @@ int main()
         playing = false;
         render (vocal, 512);
         render (out, 512);
-        pump (1.5);
+        pump (3.0);   // the mix analysis starts 600 ms after a pass and runs in the background
+
+        // Pull the stand-in vocal fader down 3 dB and play the Cycle twice more.
+        mixGain = std::pow (10.0f, -3.0f / 20.0f);
+        playing = true;
+        position = loopStart;
+        for (int wraps = 0; wraps < 2;)
+        {
+            UInt32 n = 512;
+            if (position + n > loopEnd) n = (UInt32) (loopEnd - position);
+            render (vocal, n);
+            render (out, n);
+            position += n;
+            if (position >= loopEnd) { position = loopStart; ++wraps; }
+        }
+        playing = false;
+        render (vocal, 512);
+        render (out, 512);
+        pump (3.0);   // the mix analysis starts 600 ms after a pass and runs in the background
+        {
+            NSString* sessionFolder = [@"~/Library/Application Support/Qualia/Spike/sessions" stringByExpandingTildeInPath];
+            for (NSString* f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:sessionFolder error:nil])
+            {
+                NSString* path = [sessionFolder stringByAppendingPathComponent:f];
+                NSDate* when = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileModificationDate];
+                if ([when timeIntervalSinceNow] < -5) continue;
+                NSDictionary* j = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path] options:0 error:nil];
+                std::printf ("\nMix analysis %s: compared=%d\n", [f UTF8String], [j[@"comparedWithPreviousPass"] intValue]);
+                for (NSDictionary* c in j[@"changesSincePreviousPass"])
+                    std::printf ("  change: %s, %s, %s dB\n", [c[@"name"] UTF8String], [c[@"what"] UTF8String], [[c[@"deltaDb"] description] UTF8String]);
+            }
+        }
 
         // Keep the reports from playback; reopening the vocal reuses its id and report file.
         NSString* played = [folder stringByAppendingString:@"-played"];

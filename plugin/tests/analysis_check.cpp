@@ -120,24 +120,52 @@ int main()
     const std::vector<float> guitars = instrument (2, 500, 5000, -16, n);
     const std::vector<float> bass = instrument (3, 40, 250, -14, n);
     const std::vector<float> hats = instrument (4, 6000, 12000, -26, n);
+    const std::vector<float> guitars2 = instrument (5, 500, 5000, -16, n);   // a second take of the same part
     auto mixOf = [&] (double vocalGainDb)
     {
         const double vg = std::pow (10.0, vocalGainDb / 20.0);
         std::vector<float> m (n);
-        for (size_t i = 0; i < n; ++i) m[i] = (float) (vg * vocal[i] + 0.8 * guitars[i] + bass[i] + 0.7 * hats[i]);
+        for (size_t i = 0; i < n; ++i) m[i] = (float) (vg * vocal[i] + 0.8 * guitars[i] + 0.8 * guitars2[i] + bass[i] + 0.7 * hats[i]);
         return m;
     };
+    // A summing stack holding both guitar takes, as Logic feeds it (after the tracks' faders).
+    std::vector<float> guitarBus (n);
+    for (size_t i = 0; i < n; ++i) guitarBus[i] = (float) (0.8 * guitars[i] + 0.8 * guitars2[i]);
     auto tracksFor = [&] (double vocalGainDb)
     {
         std::vector<TrackFrames> t {
-            { "v", "Vocal", false, analyse ({ vocal }) },
-            { "g", "Guitars", false, analyse ({ guitars }) },
-            { "b", "Bass", false, analyse ({ bass }) },
-            { "h", "Hats", false, analyse ({ hats }) },
-            { "m", "Stereo Out", true, analyse ({ mixOf (vocalGainDb) }) } };
+            { "v", "Vocal", false, analyse ({ vocal }), false, {} },
+            { "g", "Guitars", false, analyse ({ guitars }), false, {} },
+            { "b", "Bass", false, analyse ({ bass }), false, {} },
+            { "h", "Hats", false, analyse ({ hats }), false, {} },
+            { "g2", "Guitars 2", false, analyse ({ guitars2 }), false, {} },
+            { "gb", "Guitar Stack", false, analyse ({ guitarBus }), false, {} },
+            { "m", "Stereo Out", true, analyse ({ mixOf (vocalGainDb) }), false, {} } };
+        findBuses (t);
         return t;
     };
 
+    // Buses: the guitar stack holds both takes; the two takes do not hold each other.
+    {
+        const auto t = tracksFor (0);
+        bool stack = false, takes = false, others = false;
+        for (const auto& x : t)
+        {
+            if (x.id == "gb") stack = x.bus && x.holds.size() == 2;
+            else if (x.id == "g" || x.id == "g2") takes = takes || x.bus;
+            else if (! x.main) others = others || x.bus;
+        }
+        expect (stack, "buses: the guitar stack is found and holds both takes");
+        expect (! takes && ! others, "buses: no ordinary track is taken for a bus (two takes of one part included)");
+        const auto conflicts = findConflicts (t);
+        bool busInConflict = false;
+        for (const auto& c : conflicts) busInConflict = busInConflict || c.targetId == "gb" || c.maskerId == "gb";
+        expect (! busInConflict, "buses: the stack is not listed as covering its own tracks");
+        std::printf ("info  correlation of the guitar takes %.3f, guitars with the stack %.3f\n",
+                     waveformCorrelation (t[1], t[4]), waveformCorrelation (t[1], t[5]));
+        for (const auto& x : t)
+            if (x.bus) { std::printf ("info  bus %s holds", x.name.c_str()); for (auto& h : x.holds) std::printf (" %s", h.c_str()); std::printf ("\n"); }
+    }
     // Masking: the guitars hide the vocal in its presence range; the hats hide nobody.
     {
         const auto t = tracksFor (0);

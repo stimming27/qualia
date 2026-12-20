@@ -56,8 +56,10 @@ public:
         channels = juce::jlimit (1, 2, numChannels);
         analyzer.prepare (rate, channels);
         fifo.reset();
+        expected = INT64_MIN;
         const juce::ScopedLock fl (framesLock);
-        frames.clear();
+        runs.clear();
+        ++runNumber;
     }
 
     // Audio thread.
@@ -89,32 +91,65 @@ public:
         int s1, z1, s2, z2;
         const int ready = fifo.getNumReady();
         fifo.prepareToRead (ready, s1, z1, s2, z2);
+        // Each stretch of continuous playback is one "run": a Cycle wrap, a jump or a stop
+        // starts a new one. Frames are kept per run, so the frames of a finished Cycle pass are
+        // not overwritten by the next time round.
+        auto store = [&]
+        {
+            if (out.empty()) return;
+            const juce::ScopedLock fl (framesLock);
+            auto& run = runs[runNumber];
+            for (auto& f : out) run[f.index] = f;
+            while (run.size() > 12000) run.erase (run.begin());   // about 20 minutes
+            while (runs.size() > 6) runs.erase (runs.begin());
+            out.clear();
+        };
         auto feed = [&] (int from, int count)
         {
             for (int i = from; i < from + count; ++i)
             {
                 const auto& c = ring[(size_t) i];
+                if (c.start != expected && expected != INT64_MIN)
+                {
+                    analyzer.flush (out);
+                    store();
+                    ++runNumber;
+                }
                 const float* ptr[2] = { c.data[0], c.data[1] };
                 analyzer.feed (c.start, ptr, c.samples, out);
+                expected = c.start + c.samples;
             }
         };
         feed (s1, z1); feed (s2, z2);
         fifo.finishedRead (z1 + z2);
         if (z1 + z2 > 0) lastAudioMs = nowMs;
-        else if (nowMs - lastAudioMs > 250.0) analyzer.flush (out);   // playback stopped: close the last frame
-        if (out.empty()) return;
-        const juce::ScopedLock fl (framesLock);
-        for (auto& f : out) frames[f.index] = f;   // a repeated Cycle replaces the older frames
-        while (frames.size() > 12000) frames.erase (frames.begin());   // keep about 20 minutes
+        else if (nowMs - lastAudioMs > 250.0 && expected != INT64_MIN)
+        {
+            analyzer.flush (out);   // playback stopped: close the last frame and the run
+            store();
+            ++runNumber;
+            expected = INT64_MIN;
+        }
+        store();
     }
 
-    // Message thread: frames with index in [first, last].
+    // Any thread: the frames in [first, last] from the most recent run that has finished with
+    // them (the run is over, or it has already moved past last). Empty when no run covers them.
     std::vector<analysis::Frame> framesBetween (int64_t first, int64_t last) const
     {
         std::vector<analysis::Frame> v;
         const juce::ScopedLock fl (framesLock);
-        for (auto it = frames.lower_bound (first); it != frames.end() && it->first <= last; ++it)
-            v.push_back (it->second);
+        for (auto r = runs.rbegin(); r != runs.rend(); ++r)
+        {
+            const auto& run = r->second;
+            if (run.empty()) continue;
+            const bool finished = r->first < runNumber || run.rbegin()->first > last;
+            const auto it0 = run.lower_bound (first);
+            if (! finished || it0 == run.end() || it0->first > last) continue;
+            for (auto it = it0; it != run.end() && it->first <= last; ++it)
+                v.push_back (it->second);
+            break;
+        }
         return v;
     }
 
@@ -130,7 +165,8 @@ private:
     double sampleRate = 48000.0, lastAudioMs = 0.0;
     int channels = 2;
     juce::CriticalSection framesLock;
-    std::map<int64_t, analysis::Frame> frames;
+    std::map<int64_t, std::map<int64_t, analysis::Frame>> runs;   // run number -> frames by index
+    int64_t runNumber = 0, expected = INT64_MIN;
 };
 
 class Session

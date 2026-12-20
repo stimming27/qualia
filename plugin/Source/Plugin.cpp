@@ -56,6 +56,7 @@ public:
     ~Processor() override
     {
         stopTimer();
+        analysisPool.removeAllJobs (true, 10000);
         session->removeSink (&sink);
         session->leave (&member);   // the last report stays as it was while the instance ran
     }
@@ -407,69 +408,127 @@ private:
 
         int start1, size1, start2, size2;
         const int ready = passFifo.getNumReady();
+        const int before = (int) passes.size();
         passFifo.prepareToRead (ready, start1, size1, start2, size2);
         for (int i = 0; i < size1; ++i) passes.push_back (passRing[(size_t) (start1 + i)]);
         for (int i = 0; i < size2; ++i) passes.push_back (passRing[(size_t) (start2 + i)]);
         passFifo.finishedRead (size1 + size2);
+        if (ready > 0)
+        {
+            lastPassArrivedMs = juce::Time::getMillisecondCounterHiRes();
+            noteNewPasses (before);
+        }
         while (passes.size() > 20)
             passes.erase (passes.begin());
-        if (ready > 0)
-            lastPassArrivedMs = juce::Time::getMillisecondCounterHiRes();
         analyseLatestPass();
         writeReport();
     }
 
     // Main instance only: once a complete pass over the Cycle has finished and the analysis
     // thread has caught up, gather every track's frames for that pass and analyse them together.
+    // Main instance only. Each new pass over the whole Cycle (or a long free pass) is analysed
+    // once, across every track, on a background thread: the analysis thread needs a moment to
+    // close the last frames, so it starts 600 ms after the pass ends.
     void analyseLatestPass()
     {
-        if (! isMain() || passes.empty())
+        collectAnalysisResult();
+        if (! isMain())
             return;
-        const PassResult* latest = nullptr;
-        for (auto it = passes.rbegin(); it != passes.rend(); ++it)
-            if (it->complete || (it->kind == PassKind::free && it->m.samples > (int64_t) (getSampleRate() * 2)))
-            { latest = &*it; break; }
-        if (latest == nullptr || latest->firstSample * 1000 + latest->endSample == lastAnalysedKey)
-            return;
-        if (juce::Time::getMillisecondCounterHiRes() - lastPassArrivedMs < 600.0)
-            return;   // let the analysis thread finish the last frames
-        lastAnalysedKey = latest->firstSample * 1000 + latest->endSample;
+        if (newPassForAnalysis && ! analysisRunning.load()
+            && juce::Time::getMillisecondCounterHiRes() - lastPassArrivedMs >= 600.0)
+        {
+            newPassForAnalysis = false;
+            startAnalysis (passForAnalysis);
+        }
+    }
 
+    void noteNewPasses (int from)
+    {
+        for (size_t i = (size_t) from; i < passes.size(); ++i)
+        {
+            const auto& p = passes[i];
+            if (p.complete || (p.kind == PassKind::free && p.m.samples > (int64_t) (getSampleRate() * 2)))
+            {
+                passForAnalysis = p;
+                newPassForAnalysis = true;
+            }
+        }
+    }
+
+    void startAnalysis (const PassResult pass)
+    {
         const int64_t fl = sink.frameLength();
-        const int64_t first = latest->firstSample / fl, last = (latest->endSample - 1) / fl;
+        const int64_t first = pass.firstSample / fl, last = (pass.endSample - 1) / fl;
         struct Source { AnalysisSink* sink; std::string id, name; bool main; };
-        std::vector<Source> sources;
+        auto sources = std::make_shared<std::vector<Source>>();
         {
             const juce::ScopedLock sl (session->lock);
             for (auto* other : session->sinks)
             {
                 const auto& mb = other->member;
                 const auto name = mb.trackName.isNotEmpty() ? mb.trackName : "Unnamed track " + mb.id.substring (0, 4);
-                sources.push_back ({ other, mb.id.toStdString(), name.toStdString(), mb.main && other == &sink });
+                sources->push_back ({ other, mb.id.toStdString(), name.toStdString(), other == &sink });
             }
         }
-        std::vector<analysis::TrackFrames> tracks;
-        const analysis::TrackFrames* mixFrames = nullptr;
-        for (const auto& src : sources)
+        const double rate = getSampleRate();
+        analysisRunning = true;
+        // Sinks stay valid while the job runs: an instance leaving takes the session lock, and
+        // frames are read under each sink's own lock after checking it is still in the session.
+        analysisPool.addJob ([this, sources, first, last, pass, rate]
         {
-            auto frames = src.sink->framesBetween (first, last);
-            if (std::none_of (frames.begin(), frames.end(), [] (const analysis::Frame& f) { return analysis::active (f); }))
-                continue;   // silent or idle in this pass
-            tracks.push_back ({ src.id, src.name, src.main, std::move (frames) });
+            std::vector<analysis::TrackFrames> tracks;
+            for (const auto& src : *sources)
+            {
+                std::vector<analysis::Frame> frames;
+                {
+                    const juce::ScopedLock sl (session->lock);
+                    if (std::find (session->sinks.begin(), session->sinks.end(), src.sink) == session->sinks.end())
+                        continue;
+                    frames = src.sink->framesBetween (first, last);
+                }
+                if (std::none_of (frames.begin(), frames.end(), [] (const analysis::Frame& f) { return analysis::active (f); }))
+                    continue;   // silent or idle in this pass
+                analysis::TrackFrames t;
+                t.id = src.id; t.name = src.name; t.main = src.main; t.frames = std::move (frames);
+                tracks.push_back (std::move (t));
+            }
+            analysis::findBuses (tracks);
+            const analysis::TrackFrames* mixFrames = nullptr;
+            for (const auto& t : tracks) if (t.main) mixFrames = &t;
+
+            PassAnalysis a;
+            a.firstSample = pass.firstSample; a.endSample = pass.endSample;
+            a.sampleRate = rate; a.offline = pass.offline;
+            a.analysedAt = juce::Time::getCurrentTime().toISO8601 (true);
+            for (const auto& t : tracks)
+            {
+                a.tracks.push_back (analysis::summarize (t.id, t.name, t.main, t.frames));
+                a.tracks.back().bus = t.bus;
+                for (const auto& h : t.holds) a.tracks.back().holds.push_back (h);
+            }
+            a.conflicts = analysis::findConflicts (tracks, 20);
+            if (mixFrames != nullptr)
+                a.contributions = analysis::estimateContributions (tracks, *mixFrames, &a.contributionFitError);
+            {
+                const juce::ScopedLock rl (resultLock);
+                pendingResult = std::make_unique<PassAnalysis> (std::move (a));
+            }
+            analysisRunning = false;
+        });
+    }
+
+    // Message thread: takes a finished analysis, compares it with the previous pass over the
+    // same area, keeps it, saves it with the project and writes the session file.
+    void collectAnalysisResult()
+    {
+        std::unique_ptr<PassAnalysis> result;
+        {
+            const juce::ScopedLock rl (resultLock);
+            result = std::move (pendingResult);
         }
-        for (const auto& t : tracks) if (t.main) mixFrames = &t;
-
-        PassAnalysis a;
-        a.firstSample = latest->firstSample; a.endSample = latest->endSample;
-        a.sampleRate = getSampleRate(); a.offline = latest->offline;
-        a.analysedAt = juce::Time::getCurrentTime().toISO8601 (true);
-        for (const auto& t : tracks)
-            a.tracks.push_back (analysis::summarize (t.id, t.name, t.main, t.frames));
-        a.conflicts = analysis::findConflicts (tracks, 20);
-        if (mixFrames != nullptr)
-            a.contributions = analysis::estimateContributions (tracks, *mixFrames, &a.contributionFitError);
-
-        // Compare with the previous pass over the same area.
+        if (result == nullptr)
+            return;
+        auto& a = *result;
         for (auto it = analyses.rbegin(); it != analyses.rend(); ++it)
             if (it->firstSample == a.firstSample && it->endSample == a.endSample)
             {
@@ -477,7 +536,6 @@ private:
                 a.comparedWithPass = 1;
                 break;
             }
-
         analyses.push_back (std::move (a));
         while (analyses.size() > 8)
             analyses.erase (analyses.begin());
@@ -485,7 +543,7 @@ private:
         latestAnalysisJson = juce::JSON::toString (json::toVar (analyses.back()), true);
         auto file = reportFolder().getChildFile ("sessions").getChildFile (member.id + ".json");
         file.getParentDirectory().createDirectory();
-        file.replaceWithText (juce::JSON::toString (json::toVar (analyses.back())));
+        file.replaceWithText (latestAnalysisJson);
     }
 
 public:
@@ -503,7 +561,9 @@ public:
         const double sr = a.sampleRate > 0 ? a.sampleRate : 48000.0;
         juce::String head = analysisRestored ? "Last analysis (saved with the project): " : "Last analysis: ";
         head << juce::String ((double) a.firstSample / sr, 1) << " to " << juce::String ((double) a.endSample / sr, 1) << " s, "
-             << (int) a.tracks.size() - (a.mix() ? 1 : 0) << " tracks";
+             << (int) a.tracks.size() - (a.mix() ? 1 : 0) << " tracks playing ("
+             << (int) std::count_if (a.tracks.begin(), a.tracks.end(), [] (const analysis::TrackSummary& t) { return t.bus; })
+             << " of them stacks or buses)";
         out.add (head);
         if (const auto* m = a.mix())
             out.add ("  Mix: " + juce::String (m->loud.integrated, 1) + " LUFS, range " + juce::String (m->loud.range, 1)
@@ -653,8 +713,13 @@ private:
     std::vector<PassAnalysis> analyses;   // message thread
     juce::String latestAnalysisJson;
     bool analysisRestored = false;
-    int64_t lastAnalysedKey = -1;
     double lastPassArrivedMs = 0;
+    PassResult passForAnalysis;
+    bool newPassForAnalysis = false;
+    std::atomic<bool> analysisRunning { false };
+    juce::CriticalSection resultLock;
+    std::unique_ptr<PassAnalysis> pendingResult;   // guarded by resultLock
+    juce::ThreadPool analysisPool { juce::ThreadPoolOptions{}.withNumberOfThreads (1).withThreadName ("Qualia mix analysis") };
     Capture capture;
     params::Bindings bindings { apvts };
     TrackProcessor dsp;
