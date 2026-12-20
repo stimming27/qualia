@@ -187,6 +187,10 @@ public:
     Session() : createdAt (juce::Time::getCurrentTime()) { worker.startThread (juce::Thread::Priority::low); }
     ~Session() { worker.stopThread (2000); }
 
+    // The Stereo Out instance, which owns the one coach conversation for the whole project; every
+    // instance's Coach tab talks through it. Guarded by lock; message thread only to use.
+    void* coachHost = nullptr;
+
     void addSink (AnalysisSink* s)    { const juce::ScopedLock sl (lock); sinks.push_back (s); }
     void removeSink (AnalysisSink* s) { const juce::ScopedLock sl (lock); sinks.erase (std::remove (sinks.begin(), sinks.end(), s), sinks.end()); }
 

@@ -133,7 +133,7 @@ struct ChangeSet
 class CoachState
 {
 public:
-    struct Line { juce::String who, text; };
+    struct Line { juce::String who, text, from; };   // from: the track whose Qualia it was typed in
 
     std::vector<Line> lines;
     std::vector<Attachment> pending;   // sent with the next message, then cleared
@@ -202,6 +202,7 @@ public:
         {
             auto* l = new juce::DynamicObject();
             l->setProperty ("who", lines[i].who); l->setProperty ("text", lines[i].text);
+            if (lines[i].from.isNotEmpty()) l->setProperty ("from", lines[i].from);
             ls.add (juce::var (l));
         }
         for (const auto& s : sets)
@@ -231,7 +232,8 @@ public:
     {
         lines.clear(); sets.clear();
         if (auto* ls = v.getProperty ("lines", {}).getArray())
-            for (const auto& l : *ls) lines.push_back ({ l.getProperty ("who", {}).toString(), l.getProperty ("text", {}).toString() });
+            for (const auto& l : *ls) lines.push_back ({ l.getProperty ("who", {}).toString(), l.getProperty ("text", {}).toString(),
+                                                         l.getProperty ("from", {}).toString() });
         if (auto* ss = v.getProperty ("sets", {}).getArray())
             for (const auto& x : *ss)
             {
@@ -283,12 +285,13 @@ class CoachView final : public juce::Component, private juce::Timer
 public:
     struct Actions
     {
-        std::function<void (const juce::String&)> send;   // takes state.pending with it
+        std::function<CoachState*()> state;                  // the project's conversation (on Stereo Out); null if none
+        std::function<void (const juce::String&)> send;   // takes st().pending with it
         std::function<void()> apply, reject, undo;
         std::function<bool()> isMain;
     };
 
-    CoachView (CoachState& s, Actions a) : state (s), actions (std::move (a))
+    explicit CoachView (Actions a) : actions (std::move (a))
     {
         log.setMultiLine (true);
         log.setReadOnly (true);
@@ -344,7 +347,7 @@ public:
             refresh();
         };
         clearFiles.setTooltip ("Remove the attachments from your next message.");
-        clearFiles.onClick = [this] { state.pending.clear(); note.clear(); refresh(); };
+        clearFiles.onClick = [this] { st().pending.clear(); note.clear(); refresh(); };
         apply.onClick = [this] { actions.apply(); refresh(); };
         reject.onClick = [this] { actions.reject(); refresh(); };
         undo.onClick = [this] { actions.undo(); refresh(); };
@@ -370,14 +373,14 @@ public:
         dictate.setBounds (inside.removeFromRight (32));
         inside.removeFromRight (6);
         input.setBounds (inside);
-        const bool showFiles = ! state.pending.empty() || note.isNotEmpty();
+        const bool showFiles = ! st().pending.empty() || note.isNotEmpty();
         files.setVisible (showFiles);
-        clearFiles.setVisible (! state.pending.empty());
+        clearFiles.setVisible (! st().pending.empty());
         if (showFiles)
         {
             r.removeFromBottom (4);
             auto fileRow = r.removeFromBottom (24);
-            clearFiles.setBounds (fileRow.removeFromRight (state.pending.empty() ? 0 : 60));
+            clearFiles.setBounds (fileRow.removeFromRight (st().pending.empty() ? 0 : 60));
             files.setBounds (fileRow);
         }
         r.removeFromBottom (8);
@@ -407,7 +410,7 @@ private:
     void sendInput()
     {
         const auto text = input.getText().trim();
-        if ((text.isEmpty() && state.pending.empty()) || state.busy) return;
+        if ((text.isEmpty() && st().pending.empty()) || st().busy) return;
         note.clear();
         input.clear();
         actions.send (text);
@@ -423,8 +426,8 @@ private:
 
     void add (Attachment a)
     {
-        if (state.pending.size() >= 8) { note = "At most 8 attachments per message."; return; }
-        state.pending.push_back (std::move (a));
+        if (st().pending.size() >= 8) { note = "At most 8 attachments per message."; return; }
+        st().pending.push_back (std::move (a));
         note.clear();
     }
 
@@ -442,13 +445,14 @@ private:
             log.setColour (juce::TextEditor::textColourId, c);
             log.insertTextAtCaret (t);
         };
-        if (! actions.isMain())
-            add ("The coach lives in the Qualia on Stereo Out. Open that one to talk to it.\n", juce::Colours::grey, 14.0f, false);
-        for (const auto& l : state.lines)
+        if (actions.state == nullptr || actions.state() == nullptr)
+            add ("The coach needs a Qualia on Stereo Out. Add one there, then you can talk to the coach from any track.\n",
+                 juce::Colours::grey, 14.0f, false);
+        for (const auto& l : st().lines)
         {
             if (l.who == "You")
             {
-                add ("You\n", juce::Colour (0xffb58cff), 12.0f, true);
+                add (l.from.isEmpty() ? juce::String ("You\n") : "You  (on " + l.from + ")\n", juce::Colour (0xffb58cff), 12.0f, true);
                 add (l.text + "\n\n", juce::Colour (0xffd9c6ff), 15.0f, true);
             }
             else if (l.who == "Coach")
@@ -466,8 +470,8 @@ private:
     void refresh()
     {
         juce::String text;   // only to notice a change
-        for (const auto& l : state.lines) text << l.who << l.text;
-        text << (actions.isMain() ? "m" : "t");
+        for (const auto& l : st().lines) text << l.who << l.text;
+        text << (actions.state && actions.state() ? "m" : "t");
         if (text != shown)
         {
             shown = text;
@@ -475,7 +479,7 @@ private:
         }
         const ChangeSet* pending = nullptr;
         const ChangeSet* lastApplied = nullptr;
-        for (const auto& s : state.sets)
+        for (const auto& s : st().sets)
         {
             if (s.state == ChangeSet::State::proposed) pending = &s;
             if (s.state == ChangeSet::State::applied) lastApplied = &s;
@@ -483,25 +487,26 @@ private:
         apply.setEnabled (pending != nullptr);
         reject.setEnabled (pending != nullptr);
         undo.setEnabled (lastApplied != nullptr);
-        send.setEnabled (! state.busy);
+        send.setEnabled (! st().busy);
         juce::StringArray names;
-        for (const auto& a : state.pending) names.add (a.name);
+        for (const auto& a : st().pending) names.add (a.name);
         const auto fileText = note.isNotEmpty() ? note : names.isEmpty() ? juce::String ("No attachments")
                                                                          : "Attached: " + names.joinIntoString (", ");
         files.setColour (juce::Label::textColourId, note.isNotEmpty() ? juce::Colour (0xffffb36b)
                                                      : names.isEmpty() ? juce::Colours::grey : juce::Colour (0xffd9c6ff));
         files.setText (fileText, juce::dontSendNotification);
         files.setTooltip (fileText);
-        if ((int) state.pending.size() != shownFiles || note != shownNote)
+        if ((int) st().pending.size() != shownFiles || note != shownNote)
         {
-            shownFiles = (int) state.pending.size(); shownNote = note;
+            shownFiles = (int) st().pending.size(); shownNote = note;
             resized(); repaint();
         }
-        status.setText (state.busy ? "The coach is thinking..." : pending ? "A change set is waiting for you." : dictationHint,
+        status.setText (st().busy ? "The coach is thinking..." : pending ? "A change set is waiting for you." : dictationHint,
                         juce::dontSendNotification);
     }
 
-    CoachState& state;
+    CoachState fallback;   // shown when the project has no Qualia on Stereo Out
+    CoachState& st() { auto* s = actions.state ? actions.state() : nullptr; return s != nullptr ? *s : fallback; }
     Actions actions;
     juce::String shown;
     juce::TextEditor log, input;

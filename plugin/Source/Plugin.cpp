@@ -71,6 +71,7 @@ public:
         stopTimer();
         analysisPool.removeAllJobs (true, 10000);
         member.setParameter = nullptr;
+        { const juce::ScopedLock sl (session->lock); if (session->coachHost == this) session->coachHost = nullptr; }
         session->removeSink (&sink);
         session->leave (&member);   // the last report stays as it was while the instance ran
     }
@@ -252,6 +253,8 @@ public:
             setKeySource (xml->getStringAttribute ("keySource"));
             if (auto* saved = xml->getChildByName ("Coach"))
                 coach.fromVar (juce::JSON::parse (saved->getAllSubText()));
+            else if (coachBackup().existsAsFile())
+                coach.fromVar (juce::JSON::parse (coachBackup().loadFileAsString()));
             if (auto* last = xml->getChildByName ("LastAnalysis"))
             {
                 latestAnalysisJson = last->getAllSubText();
@@ -423,6 +426,11 @@ private:
     void timerCallback() override
     {
         resolveKeySource();   // the key track may have been added or reopened since
+        {
+            const juce::ScopedLock sl (session->lock);
+            if (member.main) session->coachHost = this;
+            else if (session->coachHost == this) session->coachHost = nullptr;
+        }
 
         int start1, size1, start2, size2;
         const int ready = passFifo.getNumReady();
@@ -584,7 +592,30 @@ public:
     CoachState coach;
     double appliedAtMs = 0, appliedPassSeconds = 0;
 
-    void coachSend (const juce::String& text)
+    // The instance that holds the project's coach conversation (the Qualia on Stereo Out), if any.
+    Processor* coachMain() const
+    {
+        const juce::ScopedLock sl (session->lock);
+        return static_cast<Processor*> (session->coachHost);
+    }
+
+    juce::String displayName() const
+    {
+        const juce::ScopedLock sl (session->lock);
+        return member.trackName.isNotEmpty() ? member.trackName : "Unnamed track " + member.id.substring (0, 4);
+    }
+
+    // A copy of the conversation next to the session files, so it survives quitting without saving
+    // and is restored when the project's saved state has none.
+    juce::File coachBackup() const { return reportFolder().getChildFile ("sessions").getChildFile (member.id + "-coach.json"); }
+    void saveCoach()
+    {
+        coachBackup().getParentDirectory().createDirectory();
+        coachBackup().replaceWithText (juce::JSON::toString (coach.toVar(), true));
+    }
+
+    // from: the track whose Qualia the message was typed in (empty on Stereo Out).
+    void coachSend (const juce::String& text, const juce::String& from = {})
     {
         juce::Array<juce::var> files;
         juce::StringArray names;
@@ -599,9 +630,11 @@ public:
         coach.pending.clear();
         auto shown = text;
         if (! names.isEmpty()) shown << (text.isEmpty() ? "" : "\n") << "[attached: " << names.joinIntoString (", ") << "]";
-        coach.lines.push_back ({ "You", shown });
+        coach.lines.push_back ({ "You", shown, from });
+        saveCoach();
         auto* body = new juce::DynamicObject();
         body->setProperty ("message", text);
+        body->setProperty ("fromTrack", from);
         body->setProperty ("attachments", files);
         body->setProperty ("mainId", member.id);
         juce::Array<juce::var> history;
@@ -615,8 +648,9 @@ public:
         body->setProperty ("history", history);
         coach.post ("/api/qualia/chat", juce::var (body), [this] (const juce::var& reply, const juce::String& error)
         {
-            if (error.isNotEmpty()) { coach.lines.push_back ({ "Qualia", error }); return; }
+            if (error.isNotEmpty()) { coach.lines.push_back ({ "Qualia", error }); saveCoach(); return; }
             coach.lines.push_back ({ "Coach", reply.getProperty ("reply", {}).toString() });
+            saveCoach();
             const auto proposal = reply.getProperty ("proposal", {});
             if (proposal.isObject())
             {
@@ -630,6 +664,7 @@ public:
                 if (set.expected.isNotEmpty()) t << "\n  Expected: " << set.expected;
                 t << "\n  Press Apply changes to hear it, then Undo last set if you don't like it.";
                 coach.lines.push_back ({ "Coach", t });
+                saveCoach();
                 coach.sets.push_back (std::move (set));
             }
         });
@@ -664,6 +699,7 @@ public:
                 if (missing > 0) t << " " << missing << " could not be applied (that track's Qualia is gone).";
                 t << " Play the loop once more and I'll check whether it did what I expected.";
                 coach.lines.push_back ({ "Qualia", t });
+                saveCoach();
                 return;
             }
     }
@@ -675,6 +711,7 @@ public:
             {
                 set.state = ChangeSet::State::rejected;
                 coach.lines.push_back ({ "Qualia", "Change set rejected. Nothing was changed." });
+                saveCoach();
             }
     }
 
@@ -693,6 +730,7 @@ public:
                         }
                 it->state = ChangeSet::State::undone;
                 coach.lines.push_back ({ "Qualia", "Undone: " + it->summary + " (" + juce::String (restored) + " settings put back)." });
+                saveCoach();
                 return;
             }
     }
@@ -719,6 +757,7 @@ public:
                     for (auto& s : coach.sets)
                         if (s.id == id && retry) { s.verified = false; if (s.retryNoted) return; s.retryNoted = true; }
                     coach.lines.push_back ({ retry ? "Qualia" : "Coach", error.isNotEmpty() ? error : reply.getProperty ("reply", {}).toString() });
+                    saveCoach();
                 });
                 return;
             }
@@ -1223,19 +1262,26 @@ private:
     juce::TextButton resetTiming { "Reset timing" }, openFolder { "Show reports" };
 };
 
-class Editor final : public juce::AudioProcessorEditor
+class Editor final : public juce::AudioProcessorEditor, private juce::Timer
 {
 public:
     explicit Editor (Processor& p)
-        : AudioProcessorEditor (p), controls (p.apvts), session (p),
-          coachView (p.coach, { [&p] (const juce::String& t) { p.coachSend (t); }, [&p] { p.coachApply(); },
-                                [&p] { p.coachReject(); }, [&p] { p.coachUndo(); }, [&p] { return p.isMain(); } })
+        : AudioProcessorEditor (p), owner (p), controls (p.apvts), session (p),
+          // Every track's Coach tab shows the one conversation held by the Qualia on Stereo Out.
+          coachView ({ [&p] { auto* m = p.coachMain(); return m != nullptr ? &m->coach : nullptr; },
+                       [&p] (const juce::String& t) { if (auto* m = p.coachMain()) m->coachSend (t, p.isMain() ? juce::String() : p.displayName()); },
+                       [&p] { if (auto* m = p.coachMain()) m->coachApply(); },
+                       [&p] { if (auto* m = p.coachMain()) m->coachReject(); },
+                       [&p] { if (auto* m = p.coachMain()) m->coachUndo(); },
+                       [&p] { return p.isMain(); } })
     {
         tabs.addTab ("Processor", juce::Colour (0xff17131f), &controls, false);
         tabs.addTab ("Session", juce::Colour (0xff17131f), &session, false);
         tabs.addTab ("Coach", juce::Colour (0xff17131f), &coachView, false);
         addAndMakeVisible (tabs);
         wordmark = juce::ImageCache::getFromMemory (BinaryData::wordmark_png, BinaryData::wordmark_pngSize);
+        timerCallback();
+        startTimerHz (1);
         setResizable (true, true);
         setResizeLimits (480, 420, 1200, 1400);
         setSize (600, 704);
@@ -1271,13 +1317,32 @@ public:
             g.drawImage (wordmark, area, juce::RectanglePlacement::xLeft | juce::RectanglePlacement::yMid
                                            | juce::RectanglePlacement::onlyReduceInSize);
         }
+        // Which track this Qualia is on, as the coach names it; unnamed tracks show their code, so
+        // a track the coach mentions by code can be found.
+        auto label = getLocalBounds().removeFromTop (headerHeight).reduced (16, 0).removeFromRight (getWidth() / 2);
+        g.setColour (juce::Colour (0xffd9c6ff));
+        g.setFont (juce::FontOptions (16.0f, juce::Font::bold));
+        g.drawText (shownName, label.removeFromTop (headerHeight / 2 + 6).withTrimmedTop (12), juce::Justification::bottomRight);
+        g.setColour (juce::Colours::grey);
+        g.setFont (juce::FontOptions (12.0f));
+        g.drawText (shownSub, label, juce::Justification::topRight);
         g.setColour (juce::Colour (0xff9900ff).withAlpha (0.5f));
         g.fillRect (0, headerHeight - 1, getWidth(), 1);
+    }
+
+    void timerCallback() override
+    {
+        const auto name = owner.displayName();
+        const auto sub = owner.isMain() ? juce::String ("Mix and coach")
+                       : name.startsWith ("Unnamed") ? juce::String ("Type a name in the Session tab") : juce::String ("Track");
+        if (name != shownName || sub != shownSub) { shownName = name; shownSub = sub; repaint (0, 0, getWidth(), headerHeight); }
     }
 
     void resized() override { tabs.setBounds (getLocalBounds().withTrimmedTop (headerHeight)); }
 
 private:
+    Processor& owner;
+    juce::String shownName, shownSub;
     juce::Image wordmark;
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
     ControlsView controls;

@@ -53,7 +53,7 @@ How to work:
 - The musician may attach screenshots (of Logic's mixer, a plug-in, an arrangement), PDFs or text files. Read what they show and say what you see in them; settings in a screenshot of another plug-in are context, not something you can change.
 - Bands are named by their centre, but each covers a range (bandRangesHz): the lowest band is everything under 100 Hz. Qualia's high-pass falls at 12 dB per octave, so a high-pass at 80 Hz removes little of the 80 to 100 Hz part. Analyses with "analysisVersion" below 2 measured bands with wide filters that let 150 to 300 Hz leak into the lowest bands; don't read those low bands as rumble, and don't compare bands across versions.
 - Compare bands only between passes over the same Cycle area (same firstSample and endSample).
-- Tracks named "Unnamed track xxxx" are ones Logic did not name. Identify them by what they hold or by their sound, and suggest the musician types a name in that Qualia's Session tab when it matters.
+- Name tracks exactly as trackNames gives them, which is what the musician sees in Logic. Never mention ids or "Unnamed track xxxx" codes on their own: the musician cannot find a track by them. For a track Logic did not name, describe it by what it sounds like and when it plays (from its loudness, bands, and which bus holds it), e.g. "the unnamed track in the Vocals stack that plays a low drone from 6 s", and add its code in brackets only as a last resort: it is shown at the top of that track's Qualia window. Suggest the musician types a name in that Qualia's Session tab when it matters.
 - Settings are addressed by track id and parameter id, exactly as get_track returns them. EQ bands: b0 low shelf, b1 to b3 bells, b4 high shelf; a band's gain does nothing until it is non-zero, and a dynamic band (b?Dyn on) only cuts by up to its range when the level passes its threshold. A keyed band or the ducker reacts to the track chosen in that Qualia's Session tab (you cannot set that choice)."""
 
 TOOLS = [
@@ -288,6 +288,9 @@ def chat(data):
         raise CoachError("Type a question or a request first.")
     if not question:
         question = "Have a look at what I attached."
+    from_track = str(data.get("fromTrack") or "").strip()
+    if from_track:
+        question = "(I'm writing this from the Qualia on the track \"%s\"; \"this track\" means that one.)\n%s" % (from_track, question)
     if messages[-1]["role"] == "user":
         messages[-1]["content"] += "\n\n" + question
     else:
