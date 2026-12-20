@@ -500,6 +500,152 @@ private:
 };
 
 //==============================================================================
+// The Processor tab: every parameter, grouped by stage. Sliders have − and + buttons that
+// move the value by one musical step (0.5 dB, a semitone, 10 % of a time).
+class ParamRow final : public juce::Component
+{
+public:
+    ParamRow (juce::AudioProcessorValueTreeState& state, const juce::String& id, const juce::String& label)
+        : param (*state.getParameter (id))
+    {
+        name.setText (label, juce::dontSendNotification);
+        name.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.85f));
+        addAndMakeVisible (name);
+        if (dynamic_cast<juce::AudioParameterBool*> (&param) != nullptr)
+        {
+            toggleAttach = std::make_unique<juce::ButtonParameterAttachment> (param, toggle);
+            addAndMakeVisible (toggle);
+            return;
+        }
+        slider.setSliderStyle (juce::Slider::LinearHorizontal);
+        slider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 90, 20);
+        sliderAttach = std::make_unique<juce::SliderParameterAttachment> (param, slider);
+        addAndMakeVisible (slider);
+        for (auto* b : { &minus, &plus })
+            addAndMakeVisible (*b);
+        minus.onClick = [this] { nudge (-1); };
+        plus.onClick = [this] { nudge (1); };
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (0, 2);
+        name.setBounds (r.removeFromLeft (170));
+        if (toggleAttach != nullptr) { toggle.setBounds (r.removeFromLeft (40)); return; }
+        minus.setBounds (r.removeFromLeft (26));
+        plus.setBounds (r.removeFromRight (26));
+        slider.setBounds (r.reduced (4, 0));
+    }
+
+private:
+    void nudge (int direction)
+    {
+        auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (&param);
+        if (ranged == nullptr) return;
+        const auto range = ranged->getNormalisableRange();
+        const float now = range.convertFrom0to1 (ranged->getValue());
+        const auto label = ranged->getLabel();
+        float next;
+        if (label == "Hz")       next = now * std::pow (2.0f, direction / 12.0f);
+        else if (label == "ms")  next = now * (direction > 0 ? 1.1f : 1.0f / 1.1f);
+        else if (label == "dB")  next = std::round ((now + 0.5f * direction) * 2.0f) / 2.0f;
+        else                     next = now + direction * juce::jmax (range.interval, (range.end - range.start) / 40.0f);
+        next = juce::jlimit (range.start, range.end, next);
+        ranged->beginChangeGesture();
+        ranged->setValueNotifyingHost (range.convertTo0to1 (next));
+        ranged->endChangeGesture();
+    }
+
+    juce::RangedAudioParameter& param;
+    juce::Label name;
+    juce::Slider slider;
+    juce::ToggleButton toggle;
+    juce::TextButton minus { "-" }, plus { "+" };
+    std::unique_ptr<juce::SliderParameterAttachment> sliderAttach;
+    std::unique_ptr<juce::ButtonParameterAttachment> toggleAttach;
+};
+
+class ControlsView final : public juce::Component
+{
+public:
+    explicit ControlsView (juce::AudioProcessorValueTreeState& state)
+    {
+        auto section = [this] (const juce::String& title) { items.push_back ({ title, nullptr }); };
+        auto row = [&] (const juce::String& id, const juce::String& label)
+        {
+            auto r = std::make_unique<ParamRow> (state, id, label);
+            content.addAndMakeVisible (*r);
+            items.push_back ({ {}, r.get() });
+            rows.push_back (std::move (r));
+        };
+        section ("Input");
+        row ("inGain", "Gain"); row ("pan", "Pan"); row ("width", "Width");
+        section ("High-pass");
+        row ("hpOn", "On"); row ("hpFreq", "Frequency");
+        for (int b = 0; b < 5; ++b)
+        {
+            section (params::bandName (b));
+            row (params::bandId (b, "Gain"), "Gain");
+            row (params::bandId (b, "Freq"), "Frequency");
+            row (params::bandId (b, "Q"), b == 0 || b == 4 ? "Slope (Q)" : "Width (Q)");
+            row (params::bandId (b, "Dyn"), "Dynamic");
+            row (params::bandId (b, "DynThr"), "Dynamic threshold");
+            row (params::bandId (b, "DynRange"), "Dynamic range");
+            row (params::bandId (b, "Keyed"), "Keyed from other track");
+        }
+        section ("De-esser");
+        row ("deessOn", "On"); row ("deessFreq", "Frequency"); row ("deessThr", "Threshold"); row ("deessRange", "Range");
+        section ("Compressor");
+        row ("compOn", "On"); row ("compThr", "Threshold"); row ("compRatio", "Ratio"); row ("compAttack", "Attack");
+        row ("compRelease", "Release"); row ("compKnee", "Knee"); row ("compMakeup", "Makeup");
+        section ("Ducker (keyed from the Session tab's key track)");
+        row ("duckOn", "On"); row ("duckThr", "Key threshold"); row ("duckDepth", "Depth");
+        row ("duckAttack", "Attack"); row ("duckRelease", "Release");
+
+        viewport.setViewedComponent (&content, false);
+        viewport.setScrollBarsShown (true, false);
+        addAndMakeVisible (viewport);
+    }
+
+    void resized() override
+    {
+        viewport.setBounds (getLocalBounds());
+        const int w = getWidth() - viewport.getScrollBarThickness() - 24;
+        int y = 6;
+        for (auto& item : items)
+        {
+            if (item.row == nullptr) { y += 10; item.titleY = y; y += 24; continue; }
+            item.row->setBounds (12, y, w, 28);
+            y += 28;
+        }
+        content.setSize (getWidth() - viewport.getScrollBarThickness(), y + 12);
+        content.titles.clear();
+        for (const auto& item : items)
+            if (item.row == nullptr) content.titles.push_back ({ item.title, item.titleY });
+        content.repaint();
+    }
+
+private:
+    struct Content final : public juce::Component
+    {
+        std::vector<std::pair<juce::String, int>> titles;
+        void paint (juce::Graphics& g) override
+        {
+            g.fillAll (juce::Colour (0xff17131f));
+            g.setColour (juce::Colour (0xffb58cff));
+            g.setFont (juce::FontOptions (15.0f, juce::Font::bold));
+            for (const auto& [t, y] : titles)
+                g.drawText (t, 12, y, getWidth() - 24, 22, juce::Justification::left);
+        }
+    };
+
+    struct Item { juce::String title; ParamRow* row; int titleY = 0; };
+    std::vector<Item> items;
+    std::vector<std::unique_ptr<ParamRow>> rows;
+    Content content;
+    juce::Viewport viewport;
+};
+
 // The Session tab: what this instance knows about Logic, the session, its key and its last pass.
 class SessionView final : public juce::Component, private juce::Timer
 {
@@ -642,7 +788,7 @@ class Editor final : public juce::AudioProcessorEditor
 {
 public:
     explicit Editor (Processor& p)
-        : AudioProcessorEditor (p), controls (p), session (p)
+        : AudioProcessorEditor (p), controls (p.apvts), session (p)
     {
         tabs.addTab ("Processor", juce::Colour (0xff17131f), &controls, false);
         tabs.addTab ("Session", juce::Colour (0xff17131f), &session, false);
@@ -656,7 +802,7 @@ public:
 
 private:
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
-    juce::GenericAudioProcessorEditor controls;
+    ControlsView controls;
     SessionView session;
 };
 
