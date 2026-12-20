@@ -584,6 +584,7 @@ private:
         for (const auto& kept : analyses) history.add (json::toVar (kept));
         file.getSiblingFile (member.id + "-history.json").replaceWithText (juce::JSON::toString (juce::var (history)));
         coachVerifyIfDue();   // after the history is on disk: the coach service reads it
+        qualiaCheck();
     }
 
 public:
@@ -733,6 +734,36 @@ public:
                 saveCoach();
                 return;
             }
+    }
+
+    // After every pass: Qualia's own checks (no Claude call). New findings appear in the chat as
+    // "Qualia check" lines; everything found is logged for review.
+    void qualiaCheck()
+    {
+        auto* body = new juce::DynamicObject();
+        body->setProperty ("mainId", member.id);
+        juce::Array<juce::var> applied;
+        for (const auto& set : coach.sets)
+            if (set.state == ChangeSet::State::applied)
+                for (const auto& c : set.changes)
+                    if (c.applied)
+                    {
+                        auto* x = new juce::DynamicObject();
+                        x->setProperty ("trackId", c.trackId); x->setProperty ("track", c.track);
+                        x->setProperty ("param", c.param); x->setProperty ("to", c.to);
+                        applied.add (juce::var (x));
+                    }
+        body->setProperty ("applied", applied);
+        coach.post ("/api/qualia/check", juce::var (body), [this] (const juce::var& reply, const juce::String& error)
+        {
+            if (error.isNotEmpty()) return;   // the coach's own errors show when you talk to it
+            if (auto* list = reply.getProperty ("issues", {}).getArray())
+            {
+                for (const auto& i : *list)
+                    coach.lines.push_back ({ "Check", i.getProperty ("text", {}).toString() });
+                if (! list->isEmpty()) saveCoach();
+            }
+        }, true);
     }
 
     // After a new analysis: if a change set was applied and a whole loop has played since, ask

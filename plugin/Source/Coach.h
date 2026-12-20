@@ -142,11 +142,15 @@ public:
 
     // Sends the musician's message (or a verify request) on a background thread. done runs on
     // the message thread with the parsed reply or an error text.
-    void post (const juce::String& path, const juce::var& body, std::function<void (const juce::var&, const juce::String&)> done)
+    // background: Qualia's own checks; they queue behind a conversation request instead of being
+    // refused, and don't show "thinking".
+    void post (const juce::String& path, const juce::var& body, std::function<void (const juce::var&, const juce::String&)> done,
+               bool background = false)
     {
-        if (busy.exchange (true)) return;
+        if (! background && busy.exchange (true)) return;
         const auto json = juce::JSON::toString (body, true);
-        pool.addJob ([this, path, json, done]
+        auto stillAlive = alive;
+        pool.addJob ([this, path, json, done, background, stillAlive]
         {
             juce::var reply; juce::String error;
             ensureService();
@@ -164,11 +168,17 @@ public:
                 if (status != 200 || ! reply.isObject())
                     error = reply.getProperty ("error", "The coach could not answer (status " + juce::String (status) + ").").toString();
             }
-            juce::MessageManager::callAsync ([this, reply, error, done] { busy = false; done (reply, error); });
+            juce::MessageManager::callAsync ([this, reply, error, done, background, stillAlive]
+            {
+                if (! *stillAlive) return;   // the plug-in was closed while the request ran
+                if (! background) busy = false;
+                done (reply, error);
+            });
         });
     }
 
-    ~CoachState() { pool.removeAllJobs (true, 2000); }
+    ~CoachState() { *alive = false; pool.removeAllJobs (true, 2000); }
+    std::shared_ptr<bool> alive = std::make_shared<bool> (true);
 
     // Background thread: starts the coach service if it is not answering. build.sh installs it in
     // Application Support; it keeps running after Logic quits, detached from this process.
@@ -459,6 +469,11 @@ private:
             {
                 add ("Coach\n", juce::Colour (0xff7fd1b9), 12.0f, true);
                 add (l.text + "\n\n", juce::Colour (0xffe6e6e6), 14.0f, false);
+            }
+            else if (l.who == "Check")
+            {
+                add ("Qualia check\n", juce::Colour (0xffffb36b), 12.0f, true);
+                add (l.text + "\n\n", juce::Colour (0xffe8d6c4), 13.5f, false);
             }
             else
                 add (l.text + "\n\n", juce::Colour (0xff9a93a8), 13.0f, false);

@@ -276,8 +276,11 @@ def chat(data):
                  + "The conversation so far follows. Reply to my last message."},
                 {"role": "assistant", "content": "I have the session. Go ahead."}]
     for turn in (data.get("history") or [])[-12:]:
-        role = "user" if turn.get("who") == "You" else "assistant"
+        who = turn.get("who")
+        role = "assistant" if who == "Coach" else "user"
         text = str(turn.get("text", ""))
+        if who in ("Qualia", "Check"):   # the plug-in's own notes (applied, undone, its checks)
+            text = "[Qualia %s] %s" % ("check" if who == "Check" else "note", text)
         if messages[-1]["role"] == role:
             messages[-1]["content"] += "\n\n" + text
         else:
@@ -388,12 +391,94 @@ def verify(data):
               "The musician applied this change set. Compare the pass before it with the first pass after it. "
               "In three or four plain sentences: did the numbers move the way the change set expected, what else changed, "
               "and what to listen for. If something did not move as expected, say so plainly and suggest undoing or a next step. "
-              "Remember a pass where the musician also moved faders by hand can mix several causes."
+              "Remember a pass where the musician also moved faders by hand can mix several causes. "
+              "If the numbers suggest Qualia itself misbehaved (a setting with no effect at all, impossible values), "
+              "end with one line starting exactly 'Possible Qualia bug:' saying what looks wrong."
               % (json.dumps(proposal, ensure_ascii=False), json.dumps(pick(before), ensure_ascii=False), json.dumps(pick(after), ensure_ascii=False)))
     reply = call_claude([{"role": "user", "content": prompt}], effort="medium")
     text = "".join(b.get("text", "") for b in reply.get("content", []) if b.get("type") == "text").strip()
     log({"kind": "verify", "changeSet": proposal["id"], "reply": text})
+    if "Possible Qualia bug:" in text:
+        issue("bug", text.split("Possible Qualia bug:", 1)[1].strip(), source="verify", changeSet=proposal["id"], mainId=main_id)
     return {"reply": text}
+
+
+#==============================================================================
+# Qualia's own checks: no Claude call, run after every pass. Each finding is said once (until it
+# goes away and comes back) and every finding is logged to coach/issues.jsonl for review.
+
+def issue(kind, text, **extra):
+    os.makedirs(COACH_DIR, exist_ok=True)
+    with open(os.path.join(COACH_DIR, "issues.jsonl"), "a") as f:
+        f.write(json.dumps(dict(extra, kind=kind, text=text, at=time.strftime("%Y-%m-%dT%H:%M:%S")), ensure_ascii=False) + "\n")
+
+
+def check(data):
+    main_id = str(data.get("mainId", ""))
+    reports = instances(main_id)
+    passes = history(main_id)
+    a = passes[-1] if passes else read_json(os.path.join(DATA, "sessions", main_id + ".json"))
+    names = {rid: (r.get("trackName") or "") for rid, r in reports.items()}
+    label = lambda rid: names.get(rid) or "an unnamed track (code %s at the top of its Qualia)" % rid[:4]
+    found = {}
+    if main_id not in reports:   # Logic is closed or this session is gone: nothing current to check
+        return {"issues": []}
+
+    # 1. A setting the coach applied is no longer what it set: changed by hand, or never applied.
+    for c in data.get("applied") or []:
+        r = reports.get(c.get("trackId"))
+        s = next((x for x in (r or {}).get("settings", []) if x.get("id") == c.get("param")), None)
+        if r and s and abs(float(s["value"]) - float(c.get("to", 0))) > max(0.02, 0.01 * abs(float(c.get("to", 0)))):
+            found["drift:%s:%s" % (c["trackId"], c["param"])] = (
+                "%s: %s is %g, but the coach set it to %g. If you didn't change it by hand, that's a Qualia bug: tell Claude."
+                % (label(c["trackId"]), s.get("name", c["param"]), round(float(s["value"]), 2), c.get("to")), "bug")
+        elif c.get("trackId") not in reports:
+            found["gone:%s" % c.get("trackId")] = ("A track the coach changed (%s) has no Qualia reporting any more." % (c.get("track") or c.get("trackId", "")[:4]), "warning")
+
+    # 2. Audio Qualia could not keep up with: that track's numbers for the pass are incomplete.
+    for rid, r in reports.items():
+        if int(r.get("analysisDroppedSamples") or 0) > 0:
+            found["dropped:%s" % rid] = ("Qualia missed some audio on %s (the computer was too busy), so its numbers are less reliable. "
+                                         "If this keeps happening, tell Claude." % label(rid), "bug")
+
+    # 3. A Qualia in this session that stopped reporting while the others carry on.
+    newest = max((os.path.getmtime(os.path.join(DATA, "instances", rid + ".json")) for rid in reports), default=0)
+    for rid in reports:
+        age = newest - os.path.getmtime(os.path.join(DATA, "instances", rid + ".json"))
+        if 30 < age < REPORT_AGE:
+            found["silent:%s" % rid] = ("The Qualia on %s stopped reporting (removed, or Logic paused it)." % label(rid), "warning")
+
+    if a:
+        tracks = a.get("tracks", [])
+        mix = next((t for t in tracks if t.get("main")), None)
+        rate, span = a.get("sampleRate") or 0, (a.get("endSample") or 0) - (a.get("firstSample") or 0)
+        # 4. A pass shorter than the Cycle area (stopped early): comparisons with it are weaker.
+        if mix and rate and span and mix.get("frames", 0) < 0.9 * span / rate * 10:
+            found["short:%s" % a.get("analysedAt")] = ("The last pass covered only %d%% of the Cycle area (playback stopped early?). "
+                                                     "Its numbers are less reliable." % (100 * mix["frames"] / (span / rate * 10)), "warning")
+        # 5. The Cycle area moved: before/after checks restart.
+        if len(passes) > 1 and (passes[-2].get("firstSample"), passes[-2].get("endSample")) != (a.get("firstSample"), a.get("endSample")):
+            found["area:%s" % a.get("analysedAt")] = ("The Cycle area changed (now %.1f s), so this pass can't be compared with the last one. "
+                                                    "Keep it where it is while checking changes." % (span / rate if rate else 0), "info")
+        # 6. The mix clips.
+        if mix and (mix.get("truePeakDb") or -200) > 0:
+            found["clip"] = ("Stereo Out peaks at %+.1f dBTP: the mix clips. Lower the master fader or what feeds it." % mix["truePeakDb"], "warning")
+        # 7. Tracks the coach can only describe, not name.
+        unnamed = [t for t in tracks if not t.get("main") and t.get("id") in reports and not names.get(t.get("id"))]
+        if unnamed:
+            found["unnamed:%d" % len(unnamed)] = ("%d tracks that played have no name from Logic. Type names in their Session tabs "
+                                                  "(the code is at the top of each Qualia window) so the coach can name them." % len(unnamed), "info")
+
+    # Say each finding once; forget findings that went away so they are said again if they return.
+    path = os.path.join(COACH_DIR, "checks-%s.json" % main_id)
+    said = set(read_json(path) or [])
+    new = [{"key": k, "text": t, "level": lvl} for k, (t, lvl) in found.items() if k not in said]
+    for n in new:
+        issue(n["level"], n["text"], key=n["key"], mainId=main_id)
+    os.makedirs(COACH_DIR, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(sorted(found), f)
+    return {"issues": new}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -415,7 +500,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "Not found"})
 
     def do_POST(self):
-        action = {"/api/qualia/chat": chat, "/api/qualia/verify": verify}.get(self.path)
+        action = {"/api/qualia/chat": chat, "/api/qualia/verify": verify, "/api/qualia/check": check}.get(self.path)
         if not action or not self.local():
             return self.reply(404 if not action else 403, {"error": "Not allowed"})
         try:
