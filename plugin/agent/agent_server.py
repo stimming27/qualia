@@ -28,7 +28,7 @@ API = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("
 SERVICE = os.environ.get("QUALIA_KEYCHAIN_SERVICE", "qualia-anthropic")
 DATA = os.path.expanduser(os.environ.get("QUALIA_DATA", "~/Library/Application Support/Qualia/Spike"))
 COACH_DIR = os.path.join(DATA, "coach")
-MAX_BODY = 200_000
+MAX_BODY = 60_000_000   # attachments: up to 8 screenshots or PDFs
 MAX_CHANGES = 10
 MAX_TOOL_ROUNDS = 8
 REPORT_AGE = float(os.environ.get("QUALIA_REPORT_AGE", "120"))   # seconds; older reports are from closed sessions
@@ -50,6 +50,7 @@ How to work:
 - Answer in a short, plain reply for a musician. The reply is shown as plain text, so write no Markdown: no asterisks, no # headings, no tables. Short lines starting with "- " are fine for lists. Explain a technical term the first time.
 - When a change would help, call propose_change_set once with a small, focused set (usually 1 to 4 changes) and say in the reply what it should do and what to listen for. Prefer gentle moves: EQ cuts or boosts of 1 to 4 dB, gain moves of 0.5 to 3 dB. Cut where something covers the track the musician cares about before boosting that track.
 - If the tool refuses a change, fix it or leave it out. Never claim a change was applied: the musician applies it.
+- The musician may attach screenshots (of Logic's mixer, a plug-in, an arrangement), PDFs or text files. Read what they show and say what you see in them; settings in a screenshot of another plug-in are context, not something you can change.
 - Tracks named "Unnamed track xxxx" are ones Logic did not name. Identify them by what they hold or by their sound, and suggest the musician types a name in that Qualia's Session tab when it matters.
 - Settings are addressed by track id and parameter id, exactly as get_track returns them. EQ bands: b0 low shelf, b1 to b3 bells, b4 high shelf; a band's gain does nothing until it is non-zero, and a dynamic band (b?Dyn on) only cuts by up to its range when the level passes its threshold. A keyed band or the ducker reacts to the track chosen in that Qualia's Session tab (you cannot set that choice)."""
 
@@ -238,6 +239,24 @@ def save_proposal(p):
         json.dump(stored, f, ensure_ascii=False, indent=1)
 
 
+def attachment_blocks(files):
+    """Screenshots, PDFs and text files sent with a message, as Claude content blocks."""
+    blocks, names = [], []
+    for f in files[:8]:
+        name, kind, data = str(f.get("name", "file"))[:120], f.get("kind"), f.get("data") or ""
+        names.append(name)
+        if kind == "image" and f.get("mediaType") in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+            blocks.append({"type": "text", "text": "Attached image: %s" % name})
+            blocks.append({"type": "image", "source": {"type": "base64", "media_type": f["mediaType"], "data": data}})
+        elif kind == "pdf":
+            blocks.append({"type": "document", "title": name, "source": {"type": "base64", "media_type": "application/pdf", "data": data}})
+        elif kind == "text":
+            blocks.append({"type": "text", "text": "<file name=\"%s\">\n%s\n</file>" % (name, data[:200_000])})
+        else:
+            raise CoachError("The coach cannot read %s." % name)
+    return blocks, names
+
+
 def chat(data):
     main_id = str(data.get("mainId", ""))
     a = analysis(main_id)
@@ -255,12 +274,17 @@ def chat(data):
         else:
             messages.append({"role": role, "content": text})
     question = str(data.get("message", "")).strip()
-    if not question:
+    blocks, names = attachment_blocks(data.get("attachments") or [])
+    if not question and not blocks:
         raise CoachError("Type a question or a request first.")
+    if not question:
+        question = "Have a look at what I attached."
     if messages[-1]["role"] == "user":
         messages[-1]["content"] += "\n\n" + question
     else:
         messages.append({"role": "user", "content": question})
+    if blocks:   # files go before the words that ask about them
+        messages[-1]["content"] = blocks + [{"type": "text", "text": messages[-1]["content"]}]
 
     proposal = None
     for _ in range(MAX_TOOL_ROUNDS):
@@ -271,7 +295,7 @@ def chat(data):
         uses = [b for b in reply["content"] if b.get("type") == "tool_use"]
         if reply.get("stop_reason") != "tool_use" or not uses:
             text = "".join(b.get("text", "") for b in reply["content"] if b.get("type") == "text").strip()
-            log({"kind": "chat", "question": question, "reply": text, "proposal": proposal})
+            log({"kind": "chat", "question": question, "attachments": names, "reply": text, "proposal": proposal})
             return {"reply": text or "(no answer)", "proposal": proposal}
         results = []
         for use in uses:

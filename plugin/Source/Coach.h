@@ -11,7 +11,57 @@
 namespace qualia
 {
 
-bool startSystemDictation();   // Dictation.mm
+bool startSystemDictation();                                   // Dictation.mm
+bool clipboardImagePng (std::vector<unsigned char>& out);      // Dictation.mm
+
+// A file or screenshot sent with the next message. Images are scaled to at most 1568 px on the
+// long side (what Claude reads at full detail) and sent as PNG; PDFs and text files as they are.
+struct Attachment
+{
+    juce::String name, kind, mediaType, data;   // kind: image, pdf, text; data: base64, or the text
+
+    static constexpr int maxSide = 1568;
+
+    static juce::String fromImage (const juce::Image& source, const juce::String& name, Attachment& out)
+    {
+        if (! source.isValid()) return "Could not read " + name + " as an image.";
+        auto image = source;
+        const auto longSide = juce::jmax (image.getWidth(), image.getHeight());
+        if (longSide > maxSide)
+        {
+            const auto scale = (double) maxSide / longSide;
+            image = image.rescaled (juce::jmax (1, juce::roundToInt (image.getWidth() * scale)),
+                                    juce::jmax (1, juce::roundToInt (image.getHeight() * scale)),
+                                    juce::Graphics::highResamplingQuality);
+        }
+        juce::MemoryOutputStream png;
+        juce::PNGImageFormat().writeImageToStream (image, png);
+        out = { name, "image", "image/png", juce::Base64::toBase64 (png.getData(), png.getDataSize()) };
+        return {};
+    }
+
+    static juce::String fromFile (const juce::File& f, Attachment& out)
+    {
+        const auto ext = f.getFileExtension().toLowerCase();
+        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" || ext == ".webp" || ext == ".heic" || ext == ".tif" || ext == ".tiff" || ext == ".bmp")
+            return fromImage (juce::ImageFileFormat::loadFrom (f), f.getFileName(), out);
+        if (f.getSize() > 20 * 1024 * 1024) return f.getFileName() + " is larger than 20 MB.";
+        if (ext == ".pdf")
+        {
+            juce::MemoryBlock bytes;
+            if (! f.loadFileAsData (bytes)) return "Could not read " + f.getFileName() + ".";
+            out = { f.getFileName(), "pdf", "application/pdf", juce::Base64::toBase64 (bytes.getData(), bytes.getSize()) };
+            return {};
+        }
+        if (ext == ".txt" || ext == ".md" || ext == ".csv" || ext == ".json" || ext == ".rtf" || ext == ".lrc")
+        {
+            if (f.getSize() > 500 * 1024) return f.getFileName() + " is too long for a text attachment.";
+            out = { f.getFileName(), "text", "text/plain", f.loadFileAsString() };
+            return {};
+        }
+        return f.getFileName() + ": the coach can read images (screenshots), PDFs and text files.";
+    }
+};
 
 constexpr const char* coachUrl = "http://127.0.0.1:8001";
 
@@ -39,6 +89,7 @@ public:
     struct Line { juce::String who, text; };
 
     std::vector<Line> lines;
+    std::vector<Attachment> pending;   // sent with the next message, then cleared
     std::vector<ChangeSet> sets;   // newest last
     std::atomic<bool> busy { false };
 
@@ -185,7 +236,7 @@ class CoachView final : public juce::Component, private juce::Timer
 public:
     struct Actions
     {
-        std::function<void (const juce::String&)> send;
+        std::function<void (const juce::String&)> send;   // takes state.pending with it
         std::function<void()> apply, reject, undo;
         std::function<bool()> isMain;
     };
@@ -213,10 +264,41 @@ public:
                                     "then click in the prompt line and press the dictation key (or Fn twice).";
             });
         };
+        attach.setTooltip ("Add screenshots, PDFs or text files to your next message.");
+        attach.onClick = [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> ("Attach files for the coach",
+                juce::File::getSpecialLocation (juce::File::userDesktopDirectory),
+                "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.heic;*.tif;*.tiff;*.bmp;*.pdf;*.txt;*.md;*.csv;*.json;*.rtf");
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles
+                                      | juce::FileBrowserComponent::canSelectMultipleItems,
+                                  [this] (const juce::FileChooser& fc)
+                                  {
+                                      for (const auto& f : fc.getResults()) addAttachment (f);
+                                      refresh();
+                                  });
+        };
+        paste.setTooltip ("Attach the image on the clipboard, e.g. a screenshot taken with Cmd-Ctrl-Shift-4.");
+        paste.onClick = [this]
+        {
+            std::vector<unsigned char> png;
+            if (! clipboardImagePng (png))
+                note = "There is no image on the clipboard. Take a screenshot with Cmd-Ctrl-Shift-4, then press Paste.";
+            else
+            {
+                Attachment a;
+                auto error = Attachment::fromImage (juce::ImageFileFormat::loadFrom (png.data(), png.size()),
+                                                    "Screenshot " + juce::Time::getCurrentTime().formatted ("%H.%M.%S"), a);
+                if (error.isNotEmpty()) note = error; else add (std::move (a));
+            }
+            refresh();
+        };
+        clearFiles.setTooltip ("Remove the attachments from your next message.");
+        clearFiles.onClick = [this] { state.pending.clear(); note.clear(); refresh(); };
         apply.onClick = [this] { actions.apply(); refresh(); };
         reject.onClick = [this] { actions.reject(); refresh(); };
         undo.onClick = [this] { actions.undo(); refresh(); };
-        for (auto* c : std::initializer_list<juce::Component*> { &log, &input, &send, &dictate, &apply, &reject, &undo, &status })
+        for (auto* c : std::initializer_list<juce::Component*> { &log, &input, &send, &dictate, &attach, &paste, &clearFiles, &files, &apply, &reject, &undo, &status })
             addAndMakeVisible (c);
         startTimerHz (4);
         refresh();
@@ -231,6 +313,14 @@ public:
         dictate.setBounds (bottom.removeFromRight (80));
         bottom.removeFromRight (6);
         input.setBounds (bottom);
+        r.removeFromBottom (6);
+        auto fileRow = r.removeFromBottom (26);
+        attach.setBounds (fileRow.removeFromLeft (80));
+        fileRow.removeFromLeft (6);
+        paste.setBounds (fileRow.removeFromLeft (130));
+        fileRow.removeFromLeft (6);
+        clearFiles.setBounds (fileRow.removeFromRight (state.pending.empty() ? 0 : 60));
+        files.setBounds (fileRow);
         r.removeFromBottom (8);
         auto buttons = r.removeFromBottom (30);
         apply.setBounds (buttons.removeFromLeft (110));
@@ -250,10 +340,25 @@ private:
     void sendInput()
     {
         const auto text = input.getText().trim();
-        if (text.isEmpty() || state.busy) return;
+        if ((text.isEmpty() && state.pending.empty()) || state.busy) return;
+        note.clear();
         input.clear();
         actions.send (text);
         refresh();
+    }
+
+    void addAttachment (const juce::File& f)
+    {
+        Attachment a;
+        auto error = Attachment::fromFile (f, a);
+        if (error.isNotEmpty()) note = error; else add (std::move (a));
+    }
+
+    void add (Attachment a)
+    {
+        if (state.pending.size() >= 8) { note = "At most 8 attachments per message."; return; }
+        state.pending.push_back (std::move (a));
+        note.clear();
     }
 
     void timerCallback() override { refresh(); }
@@ -312,6 +417,15 @@ private:
         reject.setEnabled (pending != nullptr);
         undo.setEnabled (lastApplied != nullptr);
         send.setEnabled (! state.busy);
+        juce::StringArray names;
+        for (const auto& a : state.pending) names.add (a.name);
+        const auto fileText = note.isNotEmpty() ? note : names.isEmpty() ? juce::String ("No attachments")
+                                                                         : "Attached: " + names.joinIntoString (", ");
+        files.setColour (juce::Label::textColourId, note.isNotEmpty() ? juce::Colour (0xffffb36b)
+                                                     : names.isEmpty() ? juce::Colours::grey : juce::Colour (0xffd9c6ff));
+        files.setText (fileText, juce::dontSendNotification);
+        files.setTooltip (fileText);
+        if ((int) state.pending.size() != shownFiles) { shownFiles = (int) state.pending.size(); resized(); }
         status.setText (state.busy ? "The coach is thinking..." : pending ? "A change set is waiting for you." : dictationHint,
                         juce::dontSendNotification);
     }
@@ -320,7 +434,11 @@ private:
     Actions actions;
     juce::String shown;
     juce::TextEditor log, input;
-    juce::String dictationHint;
+    juce::String dictationHint, note;
+    int shownFiles = -1;
+    std::unique_ptr<juce::FileChooser> chooser;
+    juce::TextButton attach { "Attach..." }, paste { "Paste screenshot" }, clearFiles { "Clear" };
+    juce::Label files;
     juce::TextButton dictate { "Dictate" };
     juce::TextButton send { "Send" }, apply { "Apply changes" }, reject { "Reject" }, undo { "Undo last set" };
     juce::Label status;

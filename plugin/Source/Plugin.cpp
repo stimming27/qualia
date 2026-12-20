@@ -586,9 +586,23 @@ public:
 
     void coachSend (const juce::String& text)
     {
-        coach.lines.push_back ({ "You", text });
+        juce::Array<juce::var> files;
+        juce::StringArray names;
+        for (const auto& a : coach.pending)
+        {
+            auto* f = new juce::DynamicObject();
+            f->setProperty ("name", a.name); f->setProperty ("kind", a.kind);
+            f->setProperty ("mediaType", a.mediaType); f->setProperty ("data", a.data);
+            files.add (juce::var (f));
+            names.add (a.name);
+        }
+        coach.pending.clear();
+        auto shown = text;
+        if (! names.isEmpty()) shown << (text.isEmpty() ? "" : "\n") << "[attached: " << names.joinIntoString (", ") << "]";
+        coach.lines.push_back ({ "You", shown });
         auto* body = new juce::DynamicObject();
         body->setProperty ("message", text);
+        body->setProperty ("attachments", files);
         body->setProperty ("mainId", member.id);
         juce::Array<juce::var> history;
         for (size_t i = coach.lines.size() > 13 ? coach.lines.size() - 13 : 0; i + 1 < coach.lines.size(); ++i)
