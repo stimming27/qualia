@@ -1572,7 +1572,7 @@ public:
         owner.lastTab = tabs.getCurrentTabIndex();
         const auto name = owner.displayName();
         const auto sub = owner.isMain() ? juce::String ("Mix and coach")
-                       : name.startsWith ("Unnamed") ? juce::String ("Type a name in the Session tab") : juce::String ("Track");
+                       : name.startsWith ("Unnamed") ? juce::String ("Name it in the Tracks tab") : juce::String ("Track");
         if (name != shownName || sub != shownSub) { shownName = name; shownSub = sub; repaint (0, 0, getWidth(), headerHeight); }
     }
 

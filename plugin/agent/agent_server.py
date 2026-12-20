@@ -518,8 +518,8 @@ def check(data):
         # 7. Tracks the coach can only describe, not name.
         unnamed = [t for t in tracks if not t.get("main") and t.get("id") in reports and not names.get(t.get("id"))]
         if unnamed:
-            found["unnamed:%d" % len(unnamed)] = ("%d tracks that played have no name from Logic. Type names in their Session tabs "
-                                                  "(the code is at the top of each Qualia window) so the coach can name them." % len(unnamed), "info")
+            found["unnamed:%d" % len(unnamed)] = ("%d tracks that played have no name from Logic. Type names in the Tracks tab of any Qualia "
+                                                  "(Find shows which track is which) so the coach can name them." % len(unnamed), "info")
 
     # Say each finding once; forget findings that went away so they are said again if they return.
     path = os.path.join(COACH_DIR, "checks-%s.json" % main_id)
