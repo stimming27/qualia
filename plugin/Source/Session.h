@@ -6,6 +6,7 @@
 #include <juce_core/juce_core.h>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <vector>
 #include "Analysis.h"
@@ -20,6 +21,9 @@ struct Member
     juce::String trackName;
     bool main = false;
     int slot = -1;
+    // Message thread only: sets one of this instance's parameters to a real (not normalised)
+    // value and returns the value it had. Used to apply and undo the agent's change sets.
+    std::function<bool (const juce::String& param, float value, float& previous)> setParameter;
 };
 
 // One cross-track key slot per instance. After each block the audio thread writes its level,

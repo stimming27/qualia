@@ -93,3 +93,18 @@ python3 plugin/tools/summarize_reports.py
   typed in the Session tab, else the one saved with the project (`nameSource` in the report).
 - `tests/analysis_check.cpp` checks loudness against EBU test signals, true peak, bands, frame
   alignment, masking, gain recovery and the hidden 3 dB vocal drop in a synthetic song.
+
+## Phase 5: the coach (in progress)
+
+- The Qualia on Stereo Out has a Coach tab: a chat, the proposed change set, and Apply, Reject
+  and Undo last set. Every instance reports its settings with ranges (`settings` in its report)
+  and can be set from the main instance (`Member::setParameter`, message thread only).
+- `agent/agent_server.py` (start with `agent/start-coach.command`, listens on 127.0.0.1:8001)
+  reads the latest mix analysis and the instance reports from disk, asks Claude (Opus 5.5,
+  Messages API with two tools, `get_track` and `propose_change_set`), and checks hard limits
+  before a set is offered: no changes to Stereo Out, at most 10 changes, gains at most 6 dB per
+  set, EQ within +/-12 dB, frequencies at most two octaves, high-pass at most 400 Hz, ratio at
+  most 8:1. It uses the same Keychain key as the browser coach and only the standard library.
+- After an applied set and one more full loop, the plug-in asks the service to compare the pass
+  before with the pass after against what the set expected, and shows the answer.
+- Proposals and a log are kept in `~/Library/Application Support/Qualia/Spike/coach/`.

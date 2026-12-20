@@ -9,6 +9,7 @@
 #include "Session.h"
 #include "Params.h"
 #include "MixAnalysis.h"
+#include "Coach.h"
 
 using namespace qualia;
 
@@ -48,6 +49,17 @@ public:
               .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
     {
         member.id = juce::Uuid().toDashedString();
+        member.setParameter = [this] (const juce::String& param, float value, float& previous)
+        {
+            auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (param));
+            if (p == nullptr) return false;
+            const auto& range = p->getNormalisableRange();
+            previous = range.convertFrom0to1 (p->getValue());
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (range.convertTo0to1 (range.snapToLegalValue (value)));
+            p->endChangeGesture();
+            return true;
+        };
         member.slot = session->join (&member);
         session->addSink (&sink);
         startTimerHz (2);
@@ -57,6 +69,7 @@ public:
     {
         stopTimer();
         analysisPool.removeAllJobs (true, 10000);
+        member.setParameter = nullptr;
         session->removeSink (&sink);
         session->leave (&member);   // the last report stays as it was while the instance ran
     }
@@ -470,11 +483,11 @@ private:
                 sources->push_back ({ other, mb.id.toStdString(), name.toStdString(), other == &sink });
             }
         }
-        const double rate = getSampleRate();
+        const double passRate = getSampleRate();
         analysisRunning = true;
         // Sinks stay valid while the job runs: an instance leaving takes the session lock, and
         // frames are read under each sink's own lock after checking it is still in the session.
-        analysisPool.addJob ([this, sources, first, last, pass, rate]
+        analysisPool.addJob ([this, sources, first, last, pass, passRate]
         {
             std::vector<analysis::TrackFrames> tracks;
             for (const auto& src : *sources)
@@ -498,7 +511,7 @@ private:
                 auto folder = reportFolder().getChildFile ("sessions").getChildFile ("frames");
                 folder.createDirectory();
                 auto file = folder.getChildFile (juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S") + ".qframes");
-                analysis::writeFrames (file.getFullPathName().toStdString(), pass.firstSample, pass.endSample, rate, tracks);
+                analysis::writeFrames (file.getFullPathName().toStdString(), pass.firstSample, pass.endSample, passRate, tracks);
                 auto old = folder.findChildFiles (juce::File::findFiles, false, "*.qframes");
                 std::sort (old.begin(), old.end(), [] (const juce::File& x, const juce::File& y) { return x.getFileName() < y.getFileName(); });
                 for (int k = 0; k + 8 < old.size(); ++k) old.getReference (k).deleteFile();
@@ -508,7 +521,7 @@ private:
 
             PassAnalysis a;
             a.firstSample = pass.firstSample; a.endSample = pass.endSample;
-            a.sampleRate = rate; a.offline = pass.offline;
+            a.sampleRate = passRate; a.offline = pass.offline;
             a.analysedAt = juce::Time::getCurrentTime().toISO8601 (true);
             for (const auto& t : tracks)
             {
@@ -556,10 +569,136 @@ private:
         file.replaceWithText (latestAnalysisJson);
         juce::Array<juce::var> history;   // every analysis kept, oldest first
         for (const auto& kept : analyses) history.add (json::toVar (kept));
+        coachVerifyIfDue();
         file.getSiblingFile (member.id + "-history.json").replaceWithText (juce::JSON::toString (juce::var (history)));
     }
 
 public:
+    //==========================================================================
+    // Coach (Phase 5). Main instance only; everything here runs on the message thread.
+    CoachState coach;
+    double appliedAtMs = 0, appliedPassSeconds = 0;
+
+    void coachSend (const juce::String& text)
+    {
+        coach.lines.push_back ({ "You", text });
+        auto* body = new juce::DynamicObject();
+        body->setProperty ("message", text);
+        body->setProperty ("mainId", member.id);
+        juce::Array<juce::var> history;
+        for (size_t i = coach.lines.size() > 13 ? coach.lines.size() - 13 : 0; i + 1 < coach.lines.size(); ++i)
+        {
+            auto* h = new juce::DynamicObject();
+            h->setProperty ("who", coach.lines[i].who);
+            h->setProperty ("text", coach.lines[i].text);
+            history.add (juce::var (h));
+        }
+        body->setProperty ("history", history);
+        coach.post ("/api/qualia/chat", juce::var (body), [this] (const juce::var& reply, const juce::String& error)
+        {
+            if (error.isNotEmpty()) { coach.lines.push_back ({ "Qualia", error }); return; }
+            coach.lines.push_back ({ "Coach", reply.getProperty ("reply", {}).toString() });
+            const auto proposal = reply.getProperty ("proposal", {});
+            if (proposal.isObject())
+            {
+                for (auto& old : coach.sets)
+                    if (old.state == ChangeSet::State::proposed) old.state = ChangeSet::State::rejected;
+                auto set = CoachState::parseProposal (proposal);
+                juce::String t = "Proposed change set: " + set.summary;
+                for (const auto& c : set.changes)
+                    t << "\n  - " << c.track << ", " << c.name << ": " << juce::String (c.from, 2) << " -> "
+                      << juce::String (c.to, 2) << " " << c.unit << "  (" << c.reason << ")";
+                if (set.expected.isNotEmpty()) t << "\n  Expected: " << set.expected;
+                t << "\n  Press Apply changes to hear it, then Undo last set if you don't like it.";
+                coach.lines.push_back ({ "Coach", t });
+                coach.sets.push_back (std::move (set));
+            }
+        });
+    }
+
+    std::function<bool (const juce::String&, float, float&)> setterFor (const juce::String& trackId)
+    {
+        const juce::ScopedLock sl (session->lock);
+        for (auto* m : session->members)
+            if (m->id == trackId) return m->setParameter;
+        return {};
+    }
+
+    void coachApply()
+    {
+        for (auto& set : coach.sets)
+            if (set.state == ChangeSet::State::proposed)
+            {
+                int done = 0, missing = 0;
+                for (auto& c : set.changes)
+                {
+                    auto setter = setterFor (c.trackId);
+                    if (setter && setter (c.param, c.to, c.previous)) { c.applied = true; ++done; }
+                    else ++missing;
+                }
+                set.state = ChangeSet::State::applied;
+                set.appliedAt = juce::Time::getCurrentTime().toISO8601 (true);
+                appliedAtMs = juce::Time::getMillisecondCounterHiRes();
+                appliedPassSeconds = analyses.empty() || analyses.back().sampleRate <= 0 ? 0
+                    : (double) (analyses.back().endSample - analyses.back().firstSample) / analyses.back().sampleRate;
+                juce::String t = "Applied " + juce::String (done) + " change" + (done == 1 ? "" : "s") + ".";
+                if (missing > 0) t << " " << missing << " could not be applied (that track's Qualia is gone).";
+                t << " Play the loop once more and I'll check whether it did what I expected.";
+                coach.lines.push_back ({ "Qualia", t });
+                return;
+            }
+    }
+
+    void coachReject()
+    {
+        for (auto& set : coach.sets)
+            if (set.state == ChangeSet::State::proposed)
+            {
+                set.state = ChangeSet::State::rejected;
+                coach.lines.push_back ({ "Qualia", "Change set rejected. Nothing was changed." });
+            }
+    }
+
+    void coachUndo()
+    {
+        for (auto it = coach.sets.rbegin(); it != coach.sets.rend(); ++it)
+            if (it->state == ChangeSet::State::applied)
+            {
+                int restored = 0;
+                for (auto c = it->changes.rbegin(); c != it->changes.rend(); ++c)
+                    if (c->applied)
+                        if (auto setter = setterFor (c->trackId))
+                        {
+                            float ignored = 0;
+                            if (setter (c->param, c->previous, ignored)) ++restored;
+                        }
+                it->state = ChangeSet::State::undone;
+                coach.lines.push_back ({ "Qualia", "Undone: " + it->summary + " (" + juce::String (restored) + " settings put back)." });
+                return;
+            }
+    }
+
+    // After a new analysis: if a change set was applied and a whole loop has played since, ask
+    // the coach to check the result against what it expected.
+    void coachVerifyIfDue()
+    {
+        for (auto& set : coach.sets)
+            if (set.state == ChangeSet::State::applied && ! set.verified
+                && juce::Time::getMillisecondCounterHiRes() - appliedAtMs > (appliedPassSeconds + 1.0) * 1000.0)
+            {
+                set.verified = true;
+                auto* body = new juce::DynamicObject();
+                body->setProperty ("changeSetId", set.id);
+                body->setProperty ("appliedAt", set.appliedAt);
+                body->setProperty ("mainId", member.id);
+                coach.post ("/api/qualia/verify", juce::var (body), [this] (const juce::var& reply, const juce::String& error)
+                {
+                    coach.lines.push_back ({ "Coach", error.isNotEmpty() ? error : reply.getProperty ("reply", {}).toString() });
+                });
+                return;
+            }
+    }
+
     // Plain-language lines about the latest analysis, for the window.
     juce::StringArray analysisLines() const
     {
@@ -657,6 +796,24 @@ private:
         o->setProperty ("monoOnStereoOut", v.main && getTotalNumInputChannels() == 1);
         o->setProperty ("settingsChanged", changedSettings());
         o->setProperty ("keySource", keySource);
+        {
+            // Current settings with their ranges, for the agent.
+            juce::Array<juce::var> settings;
+            for (auto* p : getParameters())
+                if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (p))
+                {
+                    const auto& r = rp->getNormalisableRange();
+                    auto* x = new juce::DynamicObject();
+                    x->setProperty ("id", rp->getParameterID());
+                    x->setProperty ("name", rp->getName (64));
+                    x->setProperty ("value", r.convertFrom0to1 (rp->getValue()));
+                    x->setProperty ("min", r.start);
+                    x->setProperty ("max", r.end);
+                    x->setProperty ("unit", rp->getLabel());
+                    settings.add (juce::var (x));
+                }
+            o->setProperty ("settings", settings);
+        }
         o->setProperty ("keyConnected", keySlot.load() >= 0);
         o->setProperty ("keyValid", keyValid.load());
         auto* gr = new juce::DynamicObject();
@@ -1045,10 +1202,13 @@ class Editor final : public juce::AudioProcessorEditor
 {
 public:
     explicit Editor (Processor& p)
-        : AudioProcessorEditor (p), controls (p.apvts), session (p)
+        : AudioProcessorEditor (p), controls (p.apvts), session (p),
+          coachView (p.coach, { [&p] (const juce::String& t) { p.coachSend (t); }, [&p] { p.coachApply(); },
+                                [&p] { p.coachReject(); }, [&p] { p.coachUndo(); }, [&p] { return p.isMain(); } })
     {
         tabs.addTab ("Processor", juce::Colour (0xff17131f), &controls, false);
         tabs.addTab ("Session", juce::Colour (0xff17131f), &session, false);
+        tabs.addTab ("Coach", juce::Colour (0xff17131f), &coachView, false);
         addAndMakeVisible (tabs);
         setResizable (true, true);
         setResizeLimits (480, 420, 1200, 1400);
@@ -1061,6 +1221,7 @@ private:
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
     ControlsView controls;
     SessionView session;
+    CoachView coachView;
 };
 
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor (*this); }
