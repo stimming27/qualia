@@ -24,6 +24,10 @@ struct Member
     // Message thread only: sets one of this instance's parameters to a real (not normalised)
     // value and returns the value it had. Used to apply and undo the agent's change sets.
     std::function<bool (const juce::String& param, float value, float& previous)> setParameter;
+    // Message thread only: type a name for this track, and make it findable in Logic (its output is
+    // muted for a few seconds with three short beeps, so its meter and sound give it away).
+    std::function<void (const juce::String& name)> rename;
+    std::function<void()> identify;
 };
 
 // One cross-track key slot per instance. After each block the audio thread writes its level,

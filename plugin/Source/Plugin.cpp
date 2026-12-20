@@ -61,6 +61,8 @@ public:
             p->endChangeGesture();
             return true;
         };
+        member.rename = [this] (const juce::String& n) { setUserName (n); };
+        member.identify = [this] { identifyLeft.store ((int) (3.0 * juce::jmax (8000.0, rate.load()))); };
         member.slot = session->join (&member);
         session->addSink (&sink);
         startTimerHz (2);
@@ -71,6 +73,8 @@ public:
         stopTimer();
         analysisPool.removeAllJobs (true, 10000);
         member.setParameter = nullptr;
+        member.rename = nullptr;
+        member.identify = nullptr;
         { const juce::ScopedLock sl (session->lock); if (session->coachHost == this) session->coachHost = nullptr; }
         session->removeSink (&sink);
         session->leave (&member);   // the last report stays as it was while the instance ran
@@ -144,6 +148,20 @@ public:
             for (int b = 0; b < numKeyBands; ++b)
                 slot.bandDb[b].store (keyOut.bandDb[b], std::memory_order_relaxed);
             slot.publishedEnd.store (t.timeInSamples + n, std::memory_order_release);
+        }
+        // Find this track: 3 s of silence with three soft 1 kHz beeps on its output.
+        if (int left = identifyLeft.load (std::memory_order_relaxed); left > 0)
+        {
+            const double fsr = sr > 0 ? sr : 48000.0;
+            const int total = (int) (3.0 * fsr);
+            for (int i = 0; i < n && left > 0; ++i, --left)
+            {
+                const int k = total - left;
+                const double tSec = k / fsr, inBeep = std::fmod (tSec, 1.0);
+                const float v = inBeep < 0.25 ? (float) (0.1 * std::sin (2.0 * juce::MathConstants<double>::pi * 1000.0 * tSec)) : 0.0f;
+                for (int c = 0; c < buffer.getNumChannels(); ++c) buffer.setSample (c, i, v);
+            }
+            identifyLeft.store (left, std::memory_order_relaxed);
         }
         keyValid.store (key.valid);
         compGr.store (m.compReductionDb); duckGr.store (m.duckReductionDb); deEssGr.store (m.deEsserReductionDb);
@@ -607,6 +625,9 @@ public:
     double appliedAtMs = 0, appliedPassSeconds = 0;
 
     int lastTab = 0;   // the editor's open tab, kept with the project
+    const PassAnalysis* lastAnalysis() const { return analyses.empty() ? nullptr : &analyses.back(); }
+    Session& sessionRef() { return *session; }
+    std::atomic<int> identifyLeft { 0 };   // samples left of a "find this track" signal
 
     // The instance that holds the project's coach conversation (the Qualia on Stereo Out), if any.
     Processor* coachMain() const
@@ -1337,11 +1358,145 @@ private:
     juce::TextButton resetTiming { "Reset timing" }, openFolder { "Show reports" };
 };
 
+// Every Qualia in the project, so tracks Logic gave no name can be found and named: Find mutes that
+// track for 3 s with three soft beeps (watch Logic's meters, or listen), then type its name here.
+class TracksView final : public juce::Component, private juce::Timer
+{
+public:
+    explicit TracksView (Processor& p) : proc (p)
+    {
+        heading.setText ("Tracks with Qualia. Press Find, watch Logic's mixer meters (the track goes quiet and beeps three times), "
+                         "then type its name.", juce::dontSendNotification);
+        heading.setColour (juce::Label::textColourId, juce::Colour (0xffd9c6ff));
+        heading.setFont (juce::FontOptions (13.5f));
+        heading.setMinimumHorizontalScale (1.0f);
+        addAndMakeVisible (heading);
+        unnamedOnly.setButtonText ("Only tracks without a name");
+        unnamedOnly.setToggleState (true, juce::dontSendNotification);
+        unnamedOnly.onClick = [this] { rebuild (true); };
+        addAndMakeVisible (unnamedOnly);
+        viewport.setViewedComponent (&list, false);
+        viewport.setScrollBarsShown (true, false);
+        addAndMakeVisible (viewport);
+        rebuild (true);
+        startTimerHz (1);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (12);
+        heading.setBounds (r.removeFromTop (40));
+        unnamedOnly.setBounds (r.removeFromTop (26));
+        r.removeFromTop (6);
+        viewport.setBounds (r);
+        layoutRows();
+    }
+
+    void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff17131f)); }
+
+private:
+    struct Row
+    {
+        juce::String id;
+        juce::Label code, info;
+        juce::TextEditor name;
+        juce::TextButton find { "Find" };
+    };
+
+    void timerCallback() override { rebuild (false); }
+
+    // Rows follow the session's members; existing rows keep their text while you type.
+    void rebuild (bool force)
+    {
+        struct Item { juce::String id, name; std::function<void (const juce::String&)> rename; std::function<void()> identify; bool main; };
+        std::vector<Item> items;
+        {
+            const juce::ScopedLock sl (proc.sessionRef().lock);
+            for (auto* m : proc.sessionRef().members)
+                if (! m->main && m->rename && (! unnamedOnly.getToggleState() || m->trackName.isEmpty()))
+                    items.push_back ({ m->id, m->trackName, m->rename, m->identify, m->main });
+        }
+        // What the last pass says about each track: how loud, a stack, or silent.
+        std::map<std::string, juce::String> about;
+        if (auto* mainProc = proc.coachMain())
+            if (auto* a = mainProc->lastAnalysis())
+                for (const auto& t : a->tracks)
+                    about[t.id] = t.activeFrames == 0 ? juce::String ("silent in the last pass")
+                                : juce::String (t.loud.integrated, 1) + " LUFS" + (t.bus ? ", a stack or bus (" + juce::String ((int) t.holds.size()) + " tracks)" : juce::String());
+        std::sort (items.begin(), items.end(), [&] (const Item& x, const Item& y)
+        {
+            const bool xs = about.count (x.id.toStdString()) == 0, ys = about.count (y.id.toStdString()) == 0;
+            if (xs != ys) return ys;                                  // tracks heard in the last pass first
+            return x.name != y.name ? x.name < y.name : x.id < y.id;
+        });
+        juce::StringArray ids;
+        for (const auto& it : items) ids.add (it.id);
+        if (! force && ids == shownIds)
+        {
+            for (auto& row : rows)
+            {
+                const auto a = about.find (row->id.toStdString());
+                row->info.setText (a != about.end() ? a->second : juce::String ("not in the last pass"), juce::dontSendNotification);
+            }
+            return;
+        }
+        shownIds = ids;
+        rows.clear();
+        for (const auto& it : items)
+        {
+            auto row = std::make_unique<Row>();
+            row->id = it.id;
+            row->code.setText (it.id.substring (0, 4), juce::dontSendNotification);
+            row->code.setColour (juce::Label::textColourId, juce::Colours::grey);
+            row->name.setText (it.name, false);
+            row->name.setTextToShowWhenEmpty ("type the track's name", juce::Colours::grey);
+            auto rename = it.rename;
+            auto* ed = &row->name;
+            row->name.onReturnKey = row->name.onFocusLost = [rename, ed] { if (rename) rename (ed->getText().trim()); };
+            auto identify = it.identify;
+            row->find.onClick = [identify] { if (identify) identify(); };
+            const auto a = about.find (it.id.toStdString());
+            row->info.setText (a != about.end() ? a->second : juce::String ("not in the last pass"), juce::dontSendNotification);
+            row->info.setColour (juce::Label::textColourId, juce::Colour (0xffb9b2c6));
+            for (auto* c : std::initializer_list<juce::Component*> { &row->code, &row->name, &row->find, &row->info })
+                list.addAndMakeVisible (c);
+            rows.push_back (std::move (row));
+        }
+        layoutRows();
+    }
+
+    void layoutRows()
+    {
+        const int w = juce::jmax (300, viewport.getWidth() - viewport.getScrollBarThickness() - 2);
+        list.setSize (w, juce::jmax (1, (int) rows.size() * 32));
+        int y = 0;
+        for (auto& row : rows)
+        {
+            auto r = juce::Rectangle<int> (0, y, w, 30).reduced (0, 2);
+            row->code.setBounds (r.removeFromLeft (46));
+            row->find.setBounds (r.removeFromLeft (54));
+            r.removeFromLeft (8);
+            row->name.setBounds (r.removeFromLeft (juce::jmax (140, w / 3)));
+            r.removeFromLeft (8);
+            row->info.setBounds (r);
+            y += 32;
+        }
+    }
+
+    Processor& proc;
+    juce::Label heading;
+    juce::ToggleButton unnamedOnly;
+    juce::Viewport viewport;
+    juce::Component list;
+    std::vector<std::unique_ptr<Row>> rows;
+    juce::StringArray shownIds;
+};
+
 class Editor final : public juce::AudioProcessorEditor, private juce::Timer
 {
 public:
     explicit Editor (Processor& p)
-        : AudioProcessorEditor (p), owner (p), controls (p.apvts), session (p),
+        : AudioProcessorEditor (p), owner (p), controls (p.apvts), session (p), tracks (p),
           // Every track's Coach tab shows the one conversation held by the Qualia on Stereo Out.
           coachView ({ [&p] { auto* m = p.coachMain(); return m != nullptr ? &m->coach : nullptr; },
                        [&p] (const juce::String& t) { if (auto* m = p.coachMain()) m->coachSend (t, p.isMain() ? juce::String() : p.displayName()); },
@@ -1355,7 +1510,8 @@ public:
         tabs.addTab ("Processor", juce::Colour (0xff17131f), &controls, false);
         tabs.addTab ("Session", juce::Colour (0xff17131f), &session, false);
         tabs.addTab ("Coach", juce::Colour (0xff17131f), &coachView, false);
-        tabs.setCurrentTabIndex (juce::jlimit (0, 2, p.lastTab));   // the tab open last time
+        tabs.addTab ("Tracks", juce::Colour (0xff17131f), &tracks, false);
+        tabs.setCurrentTabIndex (juce::jlimit (0, 3, p.lastTab));   // the tab open last time
         addAndMakeVisible (tabs);
         wordmark = juce::ImageCache::getFromMemory (BinaryData::wordmark_png, BinaryData::wordmark_pngSize);
         timerCallback();
@@ -1429,6 +1585,7 @@ private:
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
     ControlsView controls;
     SessionView session;
+    TracksView tracks;
     CoachView coachView;
 };
 
