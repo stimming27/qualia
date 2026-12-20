@@ -49,6 +49,7 @@ public:
         pool.addJob ([this, path, json, done]
         {
             juce::var reply; juce::String error;
+            ensureService();
             const auto url = juce::URL (juce::String (coachUrl) + path).withPOSTData (json);
             int status = 0;
             auto stream = url.createInputStream (juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inPostData)
@@ -68,6 +69,86 @@ public:
     }
 
     ~CoachState() { pool.removeAllJobs (true, 2000); }
+
+    // Background thread: starts the coach service if it is not answering. build.sh installs it in
+    // Application Support; it keeps running after Logic quits, detached from this process.
+    static void ensureService()
+    {
+        auto running = []
+        {
+            auto s = juce::URL (juce::String (coachUrl) + "/api/qualia/status")
+                         .createInputStream (juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress).withConnectionTimeoutMs (1500));
+            return s != nullptr && s->readEntireStreamAsString().contains ("running");
+        };
+        if (running()) return;
+        const auto folder = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+                                .getChildFile ("Application Support/Qualia/coach-service");
+        const auto script = folder.getChildFile ("agent_server.py");
+        if (! script.existsAsFile()) return;
+        const auto log = folder.getChildFile ("service.log");
+        juce::ChildProcess launcher;
+        launcher.start (juce::StringArray { "/bin/sh", "-c",
+            "nohup /usr/bin/python3 " + script.getFullPathName().quoted ('\'') + " >> " + log.getFullPathName().quoted ('\'') + " 2>&1 &" });
+        launcher.waitForProcessToFinish (3000);
+        for (int i = 0; i < 20 && ! running(); ++i) juce::Thread::sleep (250);
+    }
+
+    // Saved with the project: the conversation and every change set, so Undo works after reopening.
+    juce::var toVar() const
+    {
+        auto* o = new juce::DynamicObject();
+        juce::Array<juce::var> ls, ss;
+        for (size_t i = lines.size() > 60 ? lines.size() - 60 : 0; i < lines.size(); ++i)
+        {
+            auto* l = new juce::DynamicObject();
+            l->setProperty ("who", lines[i].who); l->setProperty ("text", lines[i].text);
+            ls.add (juce::var (l));
+        }
+        for (const auto& s : sets)
+        {
+            auto* x = new juce::DynamicObject();
+            x->setProperty ("id", s.id); x->setProperty ("summary", s.summary); x->setProperty ("expected", s.expected);
+            x->setProperty ("state", (int) s.state); x->setProperty ("appliedAt", s.appliedAt); x->setProperty ("verified", s.verified);
+            juce::Array<juce::var> cs;
+            for (const auto& c : s.changes)
+            {
+                auto* y = new juce::DynamicObject();
+                y->setProperty ("trackId", c.trackId); y->setProperty ("track", c.track); y->setProperty ("param", c.param);
+                y->setProperty ("name", c.name); y->setProperty ("unit", c.unit); y->setProperty ("reason", c.reason);
+                y->setProperty ("from", c.from); y->setProperty ("to", c.to); y->setProperty ("previous", c.previous);
+                y->setProperty ("applied", c.applied);
+                cs.add (juce::var (y));
+            }
+            x->setProperty ("changes", cs);
+            ss.add (juce::var (x));
+        }
+        o->setProperty ("lines", ls);
+        o->setProperty ("sets", ss);
+        return juce::var (o);
+    }
+
+    void fromVar (const juce::var& v)
+    {
+        lines.clear(); sets.clear();
+        if (auto* ls = v.getProperty ("lines", {}).getArray())
+            for (const auto& l : *ls) lines.push_back ({ l.getProperty ("who", {}).toString(), l.getProperty ("text", {}).toString() });
+        if (auto* ss = v.getProperty ("sets", {}).getArray())
+            for (const auto& x : *ss)
+            {
+                auto s = parseProposal (x);
+                s.state = (ChangeSet::State) juce::jlimit (0, 3, (int) x.getProperty ("state", 0));
+                if (s.state == ChangeSet::State::proposed) s.state = ChangeSet::State::rejected;   // a stale proposal is not offered again
+                s.appliedAt = x.getProperty ("appliedAt", {}).toString();
+                s.verified = true;
+                if (auto* cs = x.getProperty ("changes", {}).getArray())
+                    for (size_t i = 0; i < s.changes.size() && (int) i < cs->size(); ++i)
+                    {
+                        s.changes[i].previous = (float) (double) (*cs)[(int) i].getProperty ("previous", 0.0);
+                        s.changes[i].applied = (bool) (*cs)[(int) i].getProperty ("applied", false);
+                    }
+                sets.push_back (std::move (s));
+            }
+    }
 
     static ChangeSet parseProposal (const juce::var& p)
     {

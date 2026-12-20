@@ -99,7 +99,8 @@ python3 plugin/tools/summarize_reports.py
 - The Qualia on Stereo Out has a Coach tab: a chat, the proposed change set, and Apply, Reject
   and Undo last set. Every instance reports its settings with ranges (`settings` in its report)
   and can be set from the main instance (`Member::setParameter`, message thread only).
-- `agent/agent_server.py` (start with `agent/start-coach.command`, listens on 127.0.0.1:8001)
+- `agent/agent_server.py` (build.sh installs it in `~/Library/Application Support/Qualia/coach-service/`;
+  the plug-in starts it, detached, when it does not answer; or start it with `agent/start-coach.command`; 127.0.0.1:8001)
   reads the latest mix analysis and the instance reports from disk, asks Claude (Opus 5.5,
   Messages API with two tools, `get_track` and `propose_change_set`), and checks hard limits
   before a set is offered: no changes to Stereo Out, at most 10 changes, gains at most 6 dB per
@@ -107,4 +108,6 @@ python3 plugin/tools/summarize_reports.py
   most 8:1. It uses the same Keychain key as the browser coach and only the standard library.
 - After an applied set and one more full loop, the plug-in asks the service to compare the pass
   before with the pass after against what the set expected, and shows the answer.
+- The conversation and every change set (with the values needed to undo it) are saved with the
+  project, so Undo works after reopening.
 - Proposals and a log are kept in `~/Library/Application Support/Qualia/Spike/coach/`.

@@ -219,6 +219,8 @@ public:
         xml.setAttribute ("keySource", keySource);
         if (latestAnalysisJson.isNotEmpty())
             xml.createNewChildElement ("LastAnalysis")->addTextElement (latestAnalysisJson);
+        if (! coach.lines.empty() || ! coach.sets.empty())
+            xml.createNewChildElement ("Coach")->addTextElement (juce::JSON::toString (coach.toVar(), true));
         xml.addChildElement (apvts.copyState().createXml().release());
         xml.setAttribute ("savedAt", juce::Time::getCurrentTime().toISO8601 (true));
         ++saves;
@@ -247,6 +249,8 @@ public:
             if (auto* tree = xml->getChildByName (apvts.state.getType()))
                 apvts.replaceState (juce::ValueTree::fromXml (*tree));
             setKeySource (xml->getStringAttribute ("keySource"));
+            if (auto* saved = xml->getChildByName ("Coach"))
+                coach.fromVar (juce::JSON::parse (saved->getAllSubText()));
             if (auto* last = xml->getChildByName ("LastAnalysis"))
             {
                 latestAnalysisJson = last->getAllSubText();

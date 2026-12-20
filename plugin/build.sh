@@ -17,6 +17,10 @@ component="$build/Qualia_artefacts/Release/AU/Qualia.component"
 codesign --force --sign - "$component"          # ad hoc signature; no Apple ID needed
 rm -rf ~/Library/Audio/Plug-Ins/Components/Qualia.component
 cp -R "$component" ~/Library/Audio/Plug-Ins/Components/
+# The coach service the plug-in starts when it is not running (Phase 5).
+service=~/Library/Application\ Support/Qualia/coach-service
+mkdir -p "$service"
+cp "$here/agent/agent_server.py" "$service/agent_server.py"
 killall -9 AudioComponentRegistrar 2>/dev/null || true   # make macOS rescan the plug-in
 sleep 2
 for attempt in 1 2 3; do
