@@ -115,8 +115,11 @@ inline juce::var toVar (const PassAnalysis& a)
         auto* x = new juce::DynamicObject();
         x->setProperty ("id", juce::String (c.id));
         x->setProperty ("name", juce::String (c.name));
-        x->setProperty ("gainIntoMixDb", num (c.gainDb));
-        x->setProperty ("shareOfMixDb", num (c.shareDb));
+        x->setProperty ("feeds", juce::String (c.parentName));
+        x->setProperty ("feedsId", juce::String (c.parentId));
+        x->setProperty ("gainDb", num (c.gainDb));
+        x->setProperty ("shareDb", num (c.shareDb));
+        x->setProperty ("noiseDb", num (c.noiseDb));
         contrib.add (juce::var (x));
     }
     o->setProperty ("contributions", contrib);
@@ -167,7 +170,16 @@ inline PassAnalysis fromVar (const juce::var& v)
         }
     if (auto* arr = v.getProperty ("contributions", {}).getArray())
         for (const auto& x : *arr)
-            a.contributions.push_back ({ str (x, "id"), str (x, "name"), get (x, "gainIntoMixDb"), get (x, "shareOfMixDb") });
+        {
+            analysis::Contribution c;
+            c.id = str (x, "id"); c.name = str (x, "name");
+            c.parentId = x.hasProperty ("feedsId") ? str (x, "feedsId") : std::string ("mix");
+            c.parentName = x.hasProperty ("feeds") ? str (x, "feeds") : std::string ("the mix");
+            c.gainDb = get (x, x.hasProperty ("gainDb") ? "gainDb" : "gainIntoMixDb");
+            c.shareDb = get (x, x.hasProperty ("shareDb") ? "shareDb" : "shareOfMixDb");
+            c.noiseDb = get (x, "noiseDb", 0);
+            a.contributions.push_back (c);
+        }
     return a;
 }
 } // namespace json

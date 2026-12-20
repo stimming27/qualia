@@ -493,6 +493,16 @@ private:
                 tracks.push_back (std::move (t));
             }
             analysis::findBuses (tracks);
+            {
+                // Keep the frames of the last 8 analysed passes for re-analysis.
+                auto folder = reportFolder().getChildFile ("sessions").getChildFile ("frames");
+                folder.createDirectory();
+                auto file = folder.getChildFile (juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S") + ".qframes");
+                analysis::writeFrames (file.getFullPathName().toStdString(), pass.firstSample, pass.endSample, rate, tracks);
+                auto old = folder.findChildFiles (juce::File::findFiles, false, "*.qframes");
+                std::sort (old.begin(), old.end(), [] (const juce::File& x, const juce::File& y) { return x.getFileName() < y.getFileName(); });
+                for (int k = 0; k + 8 < old.size(); ++k) old.getReference (k).deleteFile();
+            }
             const analysis::TrackFrames* mixFrames = nullptr;
             for (const auto& t : tracks) if (t.main) mixFrames = &t;
 

@@ -16,7 +16,9 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <cstdio>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace qualia::analysis
@@ -500,58 +502,29 @@ inline std::vector<Conflict> findConflicts (const std::vector<TrackFrames>& trac
 }
 
 //==============================================================================
-// Each track's share of the mix. Qualia measures a track before its fader, so a fader move is
-// invisible to the track's own instance. The main instance can still see it: the mix's band
-// energy in each frame is close to the sum of each track's band energy times its gain into the
-// mix (fader, pan law, sends), when tracks are not strongly correlated. Solving for those gains
-// (non-negative least squares) estimates every track's gain into the mix, so a later pass shows
-// which track got louder or quieter. Treat it as an estimate: summing stacks and send returns
-// that also carry Qualia make the split between them ambiguous.
+// Each track's level where it goes. Qualia measures a track before its fader, so a fader move is
+// invisible to the track's own instance. The instance it feeds can still see it: the bus's (or
+// the mix's) band energy in each frame is close to the sum of what feeds it, each times its gain
+// (fader, pan law, sends), when sources are not strongly correlated. Solving for those gains
+// (non-negative least squares) estimates every fader. Tracks feed the bus that directly holds
+// them; tracks and buses that no bus holds feed the mix. Gains are also estimated on each half
+// of the pass separately; the difference is the estimate's noise.
 struct Contribution
 {
     std::string id, name;
-    double gainDb = -200;    // estimated gain into the mix, power-based
-    double shareDb = -200;   // the track's estimated share of the mix's energy
+    std::string parentId, parentName;   // the bus it feeds, or the mix
+    double gainDb = -200;    // estimated gain into the parent, power-based
+    double shareDb = -200;   // the track's estimated share of the parent's energy
+    double noiseDb = 0;      // difference between the two half-pass estimates
 };
 
-inline std::vector<Contribution> estimateContributions (const std::vector<TrackFrames>& tracks, const TrackFrames& mix,
-                                                        double* fitError = nullptr)
+// Non-negative least squares by projected coordinate descent on rows of relative values.
+inline std::vector<double> nnls (const std::vector<std::vector<double>>& A, size_t m, double* rmsError = nullptr)
 {
-    std::vector<const TrackFrames*> cols;
-    for (const auto& t : tracks) if (! t.main && ! t.bus) cols.push_back (&t);   // buses would count their tracks twice
-    const size_t m = cols.size();
-    std::vector<Contribution> result;
-    if (m == 0 || mix.frames.empty()) return result;
-
-    // Rows: (frame, band) where the mix has energy. Columns: tracks. Each row is scaled by the
-    // mix value so loud and quiet bands count alike (relative error).
-    std::vector<std::vector<double>> A; std::vector<double> y;
-    std::vector<size_t> cursor (m, 0);
-    for (const auto& fm : mix.frames)
-    {
-        if (! active (fm)) continue;
-        std::vector<const Frame*> row (m, nullptr);
-        for (size_t c = 0; c < m; ++c)
-        {
-            auto& fr = cols[c]->frames;
-            while (cursor[c] < fr.size() && fr[cursor[c]].index < fm.index) ++cursor[c];
-            if (cursor[c] < fr.size() && fr[cursor[c]].index == fm.index) row[c] = &fr[cursor[c]];
-        }
-        for (int k = 0; k < numBands; ++k)
-        {
-            if (fm.band[k] < 1e-9) continue;
-            std::vector<double> r (m, 0.0);
-            for (size_t c = 0; c < m; ++c) if (row[c]) r[c] = row[c]->band[k] / fm.band[k];
-            A.push_back (std::move (r)); y.push_back (1.0);
-        }
-    }
-    // Non-negative least squares by projected coordinate descent.
-    std::vector<double> g (m, 1.0);
-    std::vector<double> colNorm (m, 0.0);
+    std::vector<double> g (m, 1.0), colNorm (m, 0.0), resid (A.size());
     for (const auto& r : A) for (size_t c = 0; c < m; ++c) colNorm[c] += r[c] * r[c];
-    std::vector<double> resid (A.size());
-    for (size_t i = 0; i < A.size(); ++i) { double s = 0; for (size_t c = 0; c < m; ++c) s += A[i][c] * g[c]; resid[i] = s - y[i]; }
-    for (int iter = 0; iter < 200; ++iter)
+    for (size_t i = 0; i < A.size(); ++i) { double s = 0; for (size_t c = 0; c < m; ++c) s += A[i][c] * g[c]; resid[i] = s - 1.0; }
+    for (int iter = 0; iter < 300; ++iter)
     {
         double change = 0;
         for (size_t c = 0; c < m; ++c)
@@ -569,22 +542,92 @@ inline std::vector<Contribution> estimateContributions (const std::vector<TrackF
         }
         if (change < 1e-7) break;
     }
-    if (fitError)
+    if (rmsError)
     {
         double e = 0; for (double r : resid) e += r * r;
-        *fitError = A.empty() ? 0 : std::sqrt (e / (double) A.size());
+        *rmsError = A.empty() ? 0 : std::sqrt (e / (double) A.size());
     }
-    // Shares: each track's gained energy over the whole pass relative to the mix's.
-    double mixEnergy = 0;
-    for (const auto& fm : mix.frames) for (double e : fm.band) mixEnergy += e;
-    for (size_t c = 0; c < m; ++c)
+    return g;
+}
+
+// Gains of sources into a target over the target's active frames with index in [from, to].
+inline std::vector<double> fitGains (const std::vector<const TrackFrames*>& cols, const TrackFrames& target,
+                                     int64_t from, int64_t to, double* fitError = nullptr)
+{
+    const size_t m = cols.size();
+    std::vector<std::vector<double>> A;
+    std::vector<size_t> cursor (m, 0);
+    for (const auto& ft : target.frames)
     {
-        double e = 0;
-        for (const auto& fr : cols[c]->frames) for (double v : fr.band) e += v;
-        Contribution k; k.id = cols[c]->id; k.name = cols[c]->name;
-        k.gainDb = powerDb (g[c]);
-        k.shareDb = mixEnergy > 0 ? powerDb (g[c] * e / mixEnergy) : -200;
-        result.push_back (k);
+        if (ft.index < from || ft.index > to || ! active (ft)) continue;
+        std::vector<const Frame*> row (m, nullptr);
+        for (size_t c = 0; c < m; ++c)
+        {
+            auto& fr = cols[c]->frames;
+            while (cursor[c] < fr.size() && fr[cursor[c]].index < ft.index) ++cursor[c];
+            if (cursor[c] < fr.size() && fr[cursor[c]].index == ft.index) row[c] = &fr[cursor[c]];
+        }
+        for (int k = 0; k < numBands; ++k)
+        {
+            if (ft.band[k] < 1e-9) continue;
+            std::vector<double> r (m, 0.0);
+            for (size_t c = 0; c < m; ++c) if (row[c]) r[c] = row[c]->band[k] / ft.band[k];
+            A.push_back (std::move (r));
+        }
+    }
+    return nnls (A, m, fitError);
+}
+
+inline std::vector<Contribution> estimateContributions (const std::vector<TrackFrames>& tracks, const TrackFrames& mix,
+                                                        double* fitError = nullptr)
+{
+    std::vector<Contribution> result;
+    if (mix.frames.empty()) return result;
+    auto heldBy = [&] (const TrackFrames& bus, const std::string& id)
+    { return std::find (bus.holds.begin(), bus.holds.end(), id) != bus.holds.end(); };
+    // The bus that directly holds t: one holding t that is not held by another bus that holds t.
+    auto parentOf = [&] (const TrackFrames& t) -> const TrackFrames*
+    {
+        const TrackFrames* parent = nullptr;
+        for (const auto& b : tracks)
+            if (! b.main && b.bus && &b != &t && heldBy (b, t.id))
+                if (parent == nullptr || heldBy (*parent, b.id)) parent = &b;
+        return parent;
+    };
+    std::vector<std::pair<const TrackFrames*, std::vector<const TrackFrames*>>> groups;   // target, sources
+    groups.push_back ({ &mix, {} });
+    for (const auto& b : tracks) if (! b.main && b.bus) groups.push_back ({ &b, {} });
+    for (const auto& t : tracks)
+    {
+        if (t.main) continue;
+        const auto* p = parentOf (t);
+        for (auto& g : groups)
+            if (g.first == (p ? p : &mix)) g.second.push_back (&t);
+    }
+    const int64_t first = mix.frames.front().index, last = mix.frames.back().index, mid = (first + last) / 2;
+    for (const auto& [target, cols] : groups)
+    {
+        if (cols.empty()) continue;
+        double err = 0;
+        const auto g = fitGains (cols, *target, first, last, target == &mix ? fitError : &err);
+        const auto g1 = fitGains (cols, *target, first, mid);
+        const auto g2 = fitGains (cols, *target, mid + 1, last);
+        double targetEnergy = 0;
+        for (const auto& f : target->frames) for (double e : f.band) targetEnergy += e;
+        for (size_t c = 0; c < cols.size(); ++c)
+        {
+            double e = 0;
+            for (const auto& fr : cols[c]->frames) for (double v : fr.band) e += v;
+            Contribution k;
+            k.id = cols[c]->id; k.name = cols[c]->name;
+            k.parentId = target == &mix ? "mix" : target->id;
+            k.parentName = target == &mix ? "the mix" : target->name;
+            k.gainDb = powerDb (g[c]);
+            k.shareDb = targetEnergy > 0 ? powerDb (g[c] * e / targetEnergy) : -200;
+            const double a = powerDb (g1[c]), b = powerDb (g2[c]);
+            k.noiseDb = (a > -100 && b > -100) ? std::fabs (a - b) : 99.0;
+            result.push_back (k);
+        }
     }
     return result;
 }
@@ -608,18 +651,76 @@ inline std::vector<Change> comparePasses (const std::vector<TrackSummary>& befor
             {
                 const double d = a.loud.integrated - b.loud.integrated;
                 if (std::fabs (d) >= thresholdDb)
-                    out.push_back ({ a.id, a.name, a.main ? "mix loudness" : "track loudness (before its fader)", d });
+                    out.push_back ({ a.id, a.name, a.main ? "mix loudness" : "loudness going into its fader", d });
             }
+    // Fader changes: a gain that moved by more than its own noise, for a source that is a real
+    // part of where it goes (at least -30 dB of it).
     for (const auto& a : contribAfter)
         for (const auto& b : contribBefore)
-            if (a.id == b.id && a.gainDb > -60 && b.gainDb > -60)
+            if (a.id == b.id && a.parentId == b.parentId && a.gainDb > -60 && b.gainDb > -60
+                && std::max (a.shareDb, b.shareDb) > -30.0)
             {
                 const double d = a.gainDb - b.gainDb;
-                if (std::fabs (d) >= thresholdDb)
-                    out.push_back ({ a.id, a.name, "level in the mix (estimated, includes the fader)", d });
+                const double noise = std::max (a.noiseDb, b.noiseDb);
+                if (std::fabs (d) >= thresholdDb && std::fabs (d) > 1.5 * noise)
+                    out.push_back ({ a.id, a.name, "level into " + a.parentName + " (estimated; its fader or sends)", d });
             }
     std::sort (out.begin(), out.end(), [] (const Change& x, const Change& y) { return std::fabs (x.deltaDb) > std::fabs (y.deltaDb); });
     return out;
+}
+
+//==============================================================================
+// Frames of one pass for every track, written as a file so an analysis can be run again later
+// (tools/reanalyse.cpp) without playing the song again. Same machine and build only.
+constexpr uint32_t framesFileMagic = 0x51465231;   // "QFR1"
+
+inline bool writeFrames (const std::string& path, int64_t firstSample, int64_t endSample, double rate,
+                         const std::vector<TrackFrames>& tracks)
+{
+    static_assert (std::is_trivially_copyable_v<Frame>);
+    FILE* f = std::fopen (path.c_str(), "wb");
+    if (! f) return false;
+    auto put = [&] (const void* p, size_t n) { std::fwrite (p, 1, n, f); };
+    auto putStr = [&] (const std::string& x) { const uint32_t n = (uint32_t) x.size(); put (&n, 4); put (x.data(), n); };
+    const uint32_t magic = framesFileMagic, frameSize = (uint32_t) sizeof (Frame), count = (uint32_t) tracks.size();
+    put (&magic, 4); put (&frameSize, 4); put (&firstSample, 8); put (&endSample, 8); put (&rate, 8); put (&count, 4);
+    for (const auto& t : tracks)
+    {
+        putStr (t.id); putStr (t.name);
+        const uint8_t main = t.main ? 1 : 0; put (&main, 1);
+        const uint32_t n = (uint32_t) t.frames.size(); put (&n, 4);
+        put (t.frames.data(), sizeof (Frame) * n);
+    }
+    std::fclose (f);
+    return true;
+}
+
+inline bool readFrames (const std::string& path, int64_t& firstSample, int64_t& endSample, double& rate,
+                        std::vector<TrackFrames>& tracks)
+{
+    FILE* f = std::fopen (path.c_str(), "rb");
+    if (! f) return false;
+    bool ok = true;
+    auto get = [&] (void* p, size_t n) { ok = ok && std::fread (p, 1, n, f) == n; };
+    auto getStr = [&] { uint32_t n = 0; get (&n, 4); std::string x (ok && n < 4096 ? n : 0, '\0'); if (! x.empty()) get (x.data(), n); return x; };
+    uint32_t magic = 0, frameSize = 0, count = 0;
+    get (&magic, 4); get (&frameSize, 4);
+    if (magic != framesFileMagic || frameSize != sizeof (Frame)) { std::fclose (f); return false; }
+    get (&firstSample, 8); get (&endSample, 8); get (&rate, 8); get (&count, 4);
+    tracks.clear();
+    for (uint32_t i = 0; ok && i < count && i < 4096; ++i)
+    {
+        TrackFrames t;
+        t.id = getStr(); t.name = getStr();
+        uint8_t main = 0; get (&main, 1); t.main = main != 0;
+        uint32_t n = 0; get (&n, 4);
+        if (! ok || n > 1000000) { ok = false; break; }
+        t.frames.resize (n);
+        get (t.frames.data(), sizeof (Frame) * n);
+        tracks.push_back (std::move (t));
+    }
+    std::fclose (f);
+    return ok;
 }
 
 } // namespace qualia::analysis

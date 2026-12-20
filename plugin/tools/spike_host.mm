@@ -178,7 +178,7 @@ int main()
             {
                 NSString* path = [sessionFolder stringByAppendingPathComponent:f];
                 NSDate* when = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileModificationDate];
-                if ([when timeIntervalSinceNow] < -5 || [f hasSuffix:@"-history.json"]) continue;
+                if ([when timeIntervalSinceNow] < -5 || [f hasSuffix:@"-history.json"] || ! [f hasSuffix:@".json"]) continue;
                 NSDictionary* j = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path] options:0 error:nil];
                 std::printf ("\nMix analysis %s: compared=%d\n", [f UTF8String], [j[@"comparedWithPreviousPass"] intValue]);
                 for (NSDictionary* c in j[@"changesSincePreviousPass"])

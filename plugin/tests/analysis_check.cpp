@@ -121,17 +121,17 @@ int main()
     const std::vector<float> bass = instrument (3, 40, 250, -14, n);
     const std::vector<float> hats = instrument (4, 6000, 12000, -26, n);
     const std::vector<float> guitars2 = instrument (5, 500, 5000, -16, n);   // a second take of the same part
-    auto mixOf = [&] (double vocalGainDb)
+    auto mixOf = [&] (double vocalGainDb, double stackGainDb = 0)
     {
-        const double vg = std::pow (10.0, vocalGainDb / 20.0);
+        const double vg = std::pow (10.0, vocalGainDb / 20.0), sg = std::pow (10.0, stackGainDb / 20.0);
         std::vector<float> m (n);
-        for (size_t i = 0; i < n; ++i) m[i] = (float) (vg * vocal[i] + 0.8 * guitars[i] + 0.8 * guitars2[i] + bass[i] + 0.7 * hats[i]);
+        for (size_t i = 0; i < n; ++i) m[i] = (float) (vg * vocal[i] + sg * (0.8 * guitars[i] + 0.8 * guitars2[i]) + bass[i] + 0.7 * hats[i]);
         return m;
     };
     // A summing stack holding both guitar takes, as Logic feeds it (after the tracks' faders).
     std::vector<float> guitarBus (n);
     for (size_t i = 0; i < n; ++i) guitarBus[i] = (float) (0.8 * guitars[i] + 0.8 * guitars2[i]);
-    auto tracksFor = [&] (double vocalGainDb)
+    auto tracksFor = [&] (double vocalGainDb, double stackGainDb = 0)
     {
         std::vector<TrackFrames> t {
             { "v", "Vocal", false, analyse ({ vocal }), false, {} },
@@ -140,7 +140,7 @@ int main()
             { "h", "Hats", false, analyse ({ hats }), false, {} },
             { "g2", "Guitars 2", false, analyse ({ guitars2 }), false, {} },
             { "gb", "Guitar Stack", false, analyse ({ guitarBus }), false, {} },
-            { "m", "Stereo Out", true, analyse ({ mixOf (vocalGainDb) }), false, {} } };
+            { "m", "Stereo Out", true, analyse ({ mixOf (vocalGainDb, stackGainDb) }), false, {} } };
         findBuses (t);
         return t;
     };
@@ -190,10 +190,11 @@ int main()
         const auto cb = estimateContributions (before, before.back(), &err);
         const auto ca = estimateContributions (after, after.back());
         for (const auto& c : cb)
-            std::printf ("info  %s: estimated gain into the mix %.2f dB\n", c.name.c_str(), c.gainDb);
-        double guitarGain = -200;
-        for (const auto& c : cb) if (c.name == "Guitars") guitarGain = c.gainDb;
-        expect (std::fabs (guitarGain - 20 * std::log10 (0.8)) < 0.5, "mix share: the guitars' gain into the mix is recovered", guitarGain);
+            std::printf ("info  %s: estimated gain into %s %.2f dB (noise %.2f)\n", c.name.c_str(), c.parentName.c_str(), c.gainDb, c.noiseDb);
+        double guitarGain = -200; std::string guitarParent;
+        for (const auto& c : cb) if (c.name == "Guitars") { guitarGain = c.gainDb; guitarParent = c.parentName; }
+        expect (guitarParent == "Guitar Stack" && std::fabs (guitarGain - 20 * std::log10 (0.8)) < 0.5,
+                "mix share: the guitars' gain into their stack is recovered", guitarGain);
 
         std::vector<TrackSummary> sb, sa;
         for (const auto& t : before) sb.push_back (summarize (t.id, t.name, t.main, t.frames));
@@ -209,6 +210,23 @@ int main()
         bool blamesOthers = false;
         for (const auto& c : changes) if (! c.name.empty() && c.name != "Vocal" && c.name != "Stereo Out") blamesOthers = true;
         expect (! blamesOthers, "pass comparison: no other track is blamed");
+    }
+
+    // A folder (stack) fader: the stack is named as one change, not each track in it.
+    {
+        const auto before = tracksFor (0), after = tracksFor (0, -3);
+        const auto cb = estimateContributions (before, before.back()), ca = estimateContributions (after, after.back());
+        std::vector<TrackSummary> sb, sa;
+        for (const auto& t : before) sb.push_back (summarize (t.id, t.name, t.main, t.frames));
+        for (const auto& t : after) sa.push_back (summarize (t.id, t.name, t.main, t.frames));
+        bool stack = false, others = false;
+        for (const auto& c : comparePasses (sb, sa, cb, ca, 1.0))
+        {
+            std::printf ("info  change: %s, %s, %+.2f dB\n", c.name.c_str(), c.what.c_str(), c.deltaDb);
+            if (c.name == "Guitar Stack" && std::fabs (c.deltaDb + 3.0) < 0.5) stack = true;
+            else if (c.name != "Stereo Out") others = true;
+        }
+        expect (stack && ! others, "pass comparison: a 3 dB stack fader move is reported once, on the stack");
     }
 
     std::printf (failures ? "\n%d check(s) failed\n" : "\nAll checks passed\n", failures);
