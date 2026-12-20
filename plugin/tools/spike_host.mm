@@ -153,11 +153,12 @@ int main()
         render (out, 512);
         pump (3.0);   // the mix analysis starts 600 ms after a pass and runs in the background
 
-        // Pull the stand-in vocal fader down 3 dB and play the Cycle twice more.
+        // Pull the stand-in vocal fader down 3 dB and play the Cycle twice more, then stop half a
+        // second into a third time round, as a person does.
         mixGain = std::pow (10.0f, -3.0f / 20.0f);
         playing = true;
         position = loopStart;
-        for (int wraps = 0; wraps < 2;)
+        for (int wraps = 0; wraps < 3;)
         {
             UInt32 n = 512;
             if (position + n > loopEnd) n = (UInt32) (loopEnd - position);
@@ -165,6 +166,7 @@ int main()
             render (out, n);
             position += n;
             if (position >= loopEnd) { position = loopStart; ++wraps; }
+            if (wraps == 2 && position >= loopStart + rate / 2) break;
         }
         playing = false;
         render (vocal, 512);

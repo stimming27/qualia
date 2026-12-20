@@ -544,6 +544,9 @@ private:
         auto file = reportFolder().getChildFile ("sessions").getChildFile (member.id + ".json");
         file.getParentDirectory().createDirectory();
         file.replaceWithText (latestAnalysisJson);
+        juce::Array<juce::var> history;   // every analysis kept, oldest first
+        for (const auto& kept : analyses) history.add (json::toVar (kept));
+        file.getSiblingFile (member.id + "-history.json").replaceWithText (juce::JSON::toString (juce::var (history)));
     }
 
 public:

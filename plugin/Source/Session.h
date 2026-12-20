@@ -133,23 +133,29 @@ public:
         store();
     }
 
-    // Any thread: the frames in [first, last] from the most recent run that has finished with
-    // them (the run is over, or it has already moved past last). Empty when no run covers them.
+    // Any thread: the frames in [first, last] from the most recent finished run (it is over, or
+    // has already moved past last) that covers nearly all of that range. A short run, such as
+    // the start of a pass that was stopped, is used only when no run covers more of it.
     std::vector<analysis::Frame> framesBetween (int64_t first, int64_t last) const
     {
-        std::vector<analysis::Frame> v;
         const juce::ScopedLock fl (framesLock);
+        const auto wanted = (size_t) (last - first + 1);
+        const std::map<int64_t, analysis::Frame>* best = nullptr;
+        size_t bestCount = 0;
         for (auto r = runs.rbegin(); r != runs.rend(); ++r)
         {
             const auto& run = r->second;
             if (run.empty()) continue;
-            const bool finished = r->first < runNumber || run.rbegin()->first > last;
-            const auto it0 = run.lower_bound (first);
-            if (! finished || it0 == run.end() || it0->first > last) continue;
-            for (auto it = it0; it != run.end() && it->first <= last; ++it)
-                v.push_back (it->second);
-            break;
+            if (! (r->first < runNumber || run.rbegin()->first > last)) continue;   // still filling this range
+            size_t count = 0;
+            for (auto it = run.lower_bound (first); it != run.end() && it->first <= last; ++it) ++count;
+            if (count * 10 >= wanted * 9) { best = &run; break; }   // most recent run covering 90%
+            if (count > bestCount) { bestCount = count; best = &run; }
         }
+        std::vector<analysis::Frame> v;
+        if (best != nullptr)
+            for (auto it = best->lower_bound (first); it != best->end() && it->first <= last; ++it)
+                v.push_back (it->second);
         return v;
     }
 
