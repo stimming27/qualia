@@ -374,7 +374,9 @@ inline double waveformCorrelation (const TrackFrames& a, const TrackFrames& b, d
 // Marks tracks that hold other tracks (summing stacks, buses, and sends to reverb returns). In a
 // bus, a track it holds keeps its waveform, so the correlation is about the track's share of the
 // bus amplitude; two separate takes of the same part correlate near zero. Logic's mix (main) is left out.
-inline void findBuses (std::vector<TrackFrames>& tracks, double threshold = 0.08)
+// Threshold: in Hans's song a quiet vocal part sits at 0.074 in its stack, while unrelated
+// tracks stay below 0.05 (two melodies on the same notes reach 0.048).
+inline void findBuses (std::vector<TrackFrames>& tracks, double threshold = 0.06)
 {
     for (auto& b : tracks)
     {
@@ -430,9 +432,21 @@ inline std::vector<Conflict> findConflicts (const std::vector<TrackFrames>& trac
 {
     std::vector<Conflict> out;
     const size_t n = tracks.size();
+    // A track more than 20 dB below the loudest track (a reverb return, a quiet pad) is meant to
+    // sit underneath; being covered is not a problem for it.
+    std::vector<double> level (n, 0.0);
+    double loudest = 0;
+    for (size_t a = 0; a < n; ++a)
+    {
+        double e = 0; int k = 0;
+        for (const auto& f : tracks[a].frames) if (active (f)) { e += f.kEnergy[0] + (f.channels > 1 ? f.kEnergy[1] : 0); ++k; }
+        level[a] = k ? e / k : 0;
+        if (! tracks[a].main && ! tracks[a].bus) loudest = std::max (loudest, level[a]);
+    }
     for (size_t a = 0; a < n; ++a)
     {
         if (tracks[a].main || tracks[a].bus) continue;   // conflicts are between the tracks themselves
+        if (level[a] < loudest * 0.01) continue;
         for (size_t b = 0; b < n; ++b)
         {
             if (a == b || tracks[b].main || tracks[b].bus) continue;
