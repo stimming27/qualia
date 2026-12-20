@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <vector>
+#include <unistd.h>
 
 static const double rate = 48000.0, bpm = 120.0, spb = rate * 60.0 / bpm;
 static const double cycleStartBeat = 4.0, cycleEndBeat = 8.0;
@@ -123,7 +124,8 @@ int main()
     @autoreleasepool
     {
         NSString* folder = [@"~/Library/Application Support/Qualia/Spike/instances" stringByExpandingTildeInPath];
-        [[NSFileManager defaultManager] removeItemAtPath:folder error:nil];
+        // Reports from Logic may share this folder; only this process's instances are printed.
+        const int myPid = (int) getpid();
 
         AudioUnit vocal = open ("Vocal"), out = open ("Stereo Out");
         pump (0.3);
@@ -165,6 +167,8 @@ int main()
         {
             NSData* d = [NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:f]];
             NSDictionary* j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            if ([j[@"pid"] intValue] != myPid)
+                continue;
             std::printf ("\n%s  track=%s main=%d session=%s members=%d closing=%d restored=%s\n",
                          [f UTF8String], [j[@"trackName"] UTF8String], [j[@"main"] intValue], [j[@"session"] UTF8String],
                          [j[@"sessionMembers"] intValue], [j[@"closing"] intValue], [[j[@"restoredFromSave"] description] UTF8String]);

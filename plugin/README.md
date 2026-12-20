@@ -1,8 +1,29 @@
-# Qualia plug-in (native spike)
+# Qualia plug-in
 
-The first native step of the implementation plan: one Audio Unit that runs on every track and on
-Stereo Out in Logic Pro. It does not change the sound (gain stays at 0 dB unless you move it). It
-answers the host questions the rest of the plan depends on:
+One Audio Unit that runs on every track and on Stereo Out in Logic Pro.
+
+## Track processor (Phase 3)
+
+Signal flow: input gain, high-pass, low shelf, three bells, high shelf, de-esser, compressor,
+ducker, width, pan. Any EQ band can be dynamic (it cuts by up to its range as its detector
+rises, 2:1 above threshold) and can be keyed from another track. The ducker is always keyed.
+At default settings the plug-in is bit-exact pass-through, and latency is zero (minimum-phase
+biquads, no look-ahead). Parameter changes ramp in over about 20 ms.
+
+Cross-track keys travel through the shared session, not through Logic's sidechain: after each
+block every instance publishes its level, broadband and in six bands (60 Hz to 12 kHz), with
+the host position where the block ends. A track whose key source is another track reads those
+levels; a key that is more than one long buffer old, or from a track Logic is not processing,
+counts as silent. Choose the key track in the Session tab. Parameter ids are stable for the
+agent (Phase 5); see `Source/Params.h`.
+
+## Host questions (Phase 2)
+
+Answered in Logic Pro 13 on 2026-12-20: all instances share one process and session, every
+instance gets its track name (also after a rename), Cycle boundaries arrive exactly, Logic does
+not split blocks at the Cycle end, does not process plug-ins on empty tracks, does not undo
+changes a plug-in makes itself, and reports Cycle off during an offline bounce. Measurements
+matched a Normalize-off bounce exactly. The diagnostics stay in the Session tab:
 
 | Question | How the spike answers it |
 | --- | --- |
@@ -21,7 +42,11 @@ Measurement (sample peak, RMS and full-scale runs per channel) follows `dist/mea
 
 - `Source/Measure.h`, `Source/Capture.h`: measurement and Cycle capture, plain C++ without JUCE.
 - `Source/Session.h`: the shared in-memory session (`juce::SharedResourcePointer`) and key slots.
+- `Source/Dsp.h`: the track processor, plain C++ without JUCE.
+- `Source/Params.h`: parameter ids, ranges and defaults.
 - `Source/Plugin.cpp`: the Audio Unit and its window.
+- `tests/processor_check.cpp`: pass-through, latency, EQ shapes, compressor, dynamic and keyed
+  bands, de-esser, ducker, width, pan, click-free changes and CPU cost.
 - `tests/spike_check.cpp`: the FIRST_TASK measurement checks plus scripted host transports
   (split and wrapping Cycle ends, mid-cycle start, playhead jumps, Cycle off).
 - `tools/spike_host.mm`: a stand-in host that loads the installed plug-in twice in one process,

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Qualia VERSION 0.2.0 LANGUAGES C CXX OBJC OBJCXX)
+project(Qualia VERSION 0.3.0 LANGUAGES C CXX OBJC OBJCXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Oldest macOS")
@@ -29,3 +29,6 @@ target_link_libraries(Qualia
 # Plain C++ checks for the measurement and capture code; no JUCE needed.
 add_executable(spike_check tests/spike_check.cpp)
 target_include_directories(spike_check PRIVATE Source)
+add_executable(processor_check tests/processor_check.cpp)
+target_include_directories(processor_check PRIVATE Source)
+target_compile_options(processor_check PRIVATE -O2)

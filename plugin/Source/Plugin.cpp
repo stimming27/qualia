@@ -1,11 +1,13 @@
-// Qualia native spike (implementation plan, first native phase).
-// One Audio Unit for every track and Stereo Out. It passes audio through, joins the shared
-// session, learns its track name, captures the Cycle area, measures peak and RMS, times a
-// stand-in cross-track key, and writes what it found to a report file.
+// Qualia: one Audio Unit for every track and Stereo Out.
+// Phase 2 (host spike): joins the shared session, learns its track name, captures the Cycle
+// area, measures peak and RMS, and writes what it found to a report file.
+// Phase 3 (track processor): gain, pan, width, six-band EQ with dynamic and keyed bands,
+// de-esser, compressor and a ducker keyed from another track through the session.
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <unistd.h>
 #include "Capture.h"
 #include "Session.h"
+#include "Params.h"
 
 using namespace qualia;
 
@@ -44,9 +46,6 @@ public:
               .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
               .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
     {
-        addParameter (gain = new juce::AudioParameterFloat (juce::ParameterID { "gain", 1 }, "Gain",
-                                                            juce::NormalisableRange<float> (-12.0f, 12.0f, 0.01f), 0.0f,
-                                                            juce::AudioParameterFloatAttributes().withLabel ("dB")));
         member.id = juce::Uuid().toDashedString();
         member.slot = session->join (&member);
         startTimerHz (2);
@@ -64,8 +63,8 @@ public:
     {
         rate.store (sampleRate);
         maxBlock.store (maximumBlockSize);
-        smoothedGain.reset (sampleRate, 0.03);
-        smoothedGain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (gain->get()));
+        dsp.prepare (sampleRate, juce::jmax (1, getTotalNumInputChannels()));
+        setLatencySamples (dsp.latencySamples());
     }
 
     void releaseResources() override {}
@@ -80,6 +79,7 @@ public:
     void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
         juce::ScopedNoDenormals noDenormals;
+        const auto ticks0 = juce::Time::getHighResolutionTicks();
         const int n = buffer.getNumSamples();
         const int channels = juce::jmin (buffer.getNumChannels(), getTotalNumInputChannels());
         const double sr = getSampleRate();
@@ -99,30 +99,32 @@ public:
             }
         }
 
-        // Measure the input, before the gain stage.
+        // Measure the input, before the processor.
         PassResult finished[2];
         const int count = capture.process (t, buffer.getArrayOfReadPointers(), channels, n, sr, offline, finished);
         for (int i = 0; i < count; ++i)
             pushPass (finished[i]);
 
-        if (t.playing && t.hasTime)
+        const bool rolling = t.playing && t.hasTime;
+        if (rolling)
             timeKey (t.timeInSamples, n, sr);
 
-        // Pass-through, bit-exact at 0 dB.
-        smoothedGain.setTargetValue (juce::Decibels::decibelsToGain (gain->get()));
-        if (smoothedGain.isSmoothing())
+        // The track processor. At default settings it is bit-exact pass-through.
+        const KeyInput key = rolling ? readKey (t.timeInSamples, n) : KeyInput {};
+        KeyOutput keyOut;
+        Meters m;
+        dsp.process (buffer.getArrayOfWritePointers(), channels, n, bindings.read(), key, keyOut, m);
+        if (rolling && member.slot >= 0)
         {
-            for (int i = 0; i < n; ++i)
-            {
-                const float g = smoothedGain.getNextValue();
-                for (int c = 0; c < buffer.getNumChannels(); ++c)
-                    buffer.getWritePointer (c)[i] *= g;
-            }
+            auto& slot = session->slots[member.slot];
+            slot.broadDb.store (keyOut.broadDb, std::memory_order_relaxed);
+            for (int b = 0; b < numKeyBands; ++b)
+                slot.bandDb[b].store (keyOut.bandDb[b], std::memory_order_relaxed);
+            slot.publishedEnd.store (t.timeInSamples + n, std::memory_order_release);
         }
-        else if (smoothedGain.getTargetValue() != 1.0f)
-        {
-            buffer.applyGain (smoothedGain.getTargetValue());
-        }
+        keyValid.store (key.valid);
+        compGr.store (m.compReductionDb); duckGr.store (m.duckReductionDb); deEssGr.store (m.deEsserReductionDb);
+        for (int b = 0; b < 5; ++b) bandGr[b].store (m.bandReductionDb[b]);
 
         // Transport snapshot for the window and the report.
         playing.store (t.playing);
@@ -138,6 +140,12 @@ public:
         else         realtimeBlocks.fetch_add (1);
         cycleEdge.store (capture.cycleEndsAtBlockEdge);
         cycleInside.store (capture.cycleEndsInsideBlock);
+
+        // Processing time as a share of the block's duration.
+        const double used = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - ticks0);
+        const double share = sr > 0 && n > 0 ? used / (n / sr) * 100.0 : 0.0;
+        cpuAvg.store (cpuAvg.load() * 0.99 + share * 0.01);
+        if (share > cpuMax.load()) cpuMax.store (share);
     }
 
     // Logic passes the track name through the AU context name, also after a rename.
@@ -171,7 +179,8 @@ public:
             xml.setAttribute ("id", member.id);
             xml.setAttribute ("trackName", member.trackName);
         }
-        xml.setAttribute ("gain", (double) gain->get());
+        xml.setAttribute ("keySource", keySource);
+        xml.addChildElement (apvts.copyState().createXml().release());
         xml.setAttribute ("savedAt", juce::Time::getCurrentTime().toISO8601 (true));
         ++saves;
         copyXmlToBinary (xml, dest);
@@ -196,21 +205,46 @@ public:
             }
             if (oldId != member.id)
                 reportFolder().getChildFile ("instances").getChildFile (oldId + ".json").deleteFile();
-            gain->setValueNotifyingHost (gain->convertTo0to1 ((float) xml->getDoubleAttribute ("gain", 0.0)));
+            if (auto* tree = xml->getChildByName (apvts.state.getType()))
+                apvts.replaceState (juce::ValueTree::fromXml (*tree));
+            setKeySource (xml->getStringAttribute ("keySource"));
             restoredFrom = xml->getStringAttribute ("savedAt");
             restoredTrackName = xml->getStringAttribute ("trackName");
         }
     }
 
-    // Called from the window: a change the plug-in makes itself, announced to Logic as a gesture.
-    void nudgeGain (float db)
+    // The track whose key drives this track's keyed bands and ducker, by instance id.
+    void setKeySource (const juce::String& id)
     {
-        const float target = juce::jlimit (-12.0f, 12.0f, gain->get() + db);
-        gain->beginChangeGesture();
-        gain->setValueNotifyingHost (gain->convertTo0to1 (target));
-        gain->endChangeGesture();
-        ++pluginChanges;
+        keySource = id;
+        resolveKeySource();
     }
+
+    juce::String getKeySource() const { return keySource; }
+
+    // Session members other than this one, as (id, track name).
+    std::vector<std::pair<juce::String, juce::String>> otherMembers() const
+    {
+        std::vector<std::pair<juce::String, juce::String>> list;
+        const juce::ScopedLock sl (session->lock);
+        for (auto* other : session->members)
+            if (other != &member)
+                list.emplace_back (other->id, other->trackName.isEmpty() ? other->id.substring (0, 8) : other->trackName);
+        return list;
+    }
+
+    // Parameters that differ from their defaults, for the report and the window.
+    juce::StringArray changedSettings() const
+    {
+        juce::StringArray out;
+        for (auto* p : getParameters())
+            if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (p))
+                if (std::abs (r->getValue() - r->getDefaultValue()) > 1.0e-4f)
+                    out.add (r->getName (64) + " " + r->getCurrentValueAsText() + r->getLabel().trimStart().replace ("dB", " dB").replace ("Hz", " Hz").replace ("ms", " ms"));
+        return out;
+    }
+
+    juce::AudioProcessorValueTreeState apvts { *this, nullptr, "QualiaParameters", params::layout() };
 
     void resetTiming()
     {
@@ -250,13 +284,16 @@ public:
         return v;
     }
 
-    juce::AudioParameterFloat* gain = nullptr;
+    std::atomic<bool> keyValid { false };
+    std::atomic<float> compGr { 0 }, duckGr { 0 }, deEssGr { 0 }, bandGr[5] {};
+    std::atomic<double> cpuAvg { 0 }, cpuMax { 0 };
+    std::atomic<int> keySlot { -1 };
     std::atomic<bool> playing { false }, looping { false }, hasTime { false }, hasLoop { false };
     std::atomic<int64_t> position { 0 }, offlineBlocks { 0 }, realtimeBlocks { 0 }, cycleEdge { 0 }, cycleInside { 0 };
     std::atomic<double> bpm { 0 }, loopStart { 0 }, loopEnd { 0 }, rate { 0 };
     std::atomic<int> lastBlock { 0 }, maxBlock { 0 };
     std::atomic<int64_t> keyReady { 0 }, keyLate { 0 }, keyStale { 0 }, keyChecks { 0 }, keyMaxLate { 0 }, keyMaxLead { 0 };
-    std::atomic<int> nameUpdates { 0 }, pluginChanges { 0 }, saves { 0 }, duplicateIds { 0 };
+    std::atomic<int> nameUpdates { 0 }, saves { 0 }, duplicateIds { 0 };
 
 private:
     // Would a key published by each other track already cover this block? Compares the host
@@ -278,8 +315,39 @@ private:
             else if (diff >= 0) { keyReady.fetch_add (1, std::memory_order_relaxed); if (diff > keyMaxLead.load()) keyMaxLead.store (diff); }
             else                { keyLate.fetch_add (1, std::memory_order_relaxed);  if (-diff > keyMaxLate.load()) keyMaxLate.store (-diff); }
         }
-        if (member.slot >= 0)
-            session->slots[member.slot].publishedEnd.store (myEnd, std::memory_order_release);
+    }
+
+    // The key track's levels for this block, if it has published a block that ends no more than
+    // one long buffer before this one (tracks render in parallel, so a key can be a buffer late).
+    KeyInput readKey (int64_t start, int n) const noexcept
+    {
+        KeyInput k;
+        const int slot = keySlot.load (std::memory_order_relaxed);
+        if (slot < 0 || slot >= Session::maxSlots || session->slots[slot].owner.load (std::memory_order_relaxed) == 0)
+            return k;
+        const auto& ks = session->slots[slot];
+        const int64_t theirEnd = ks.publishedEnd.load (std::memory_order_acquire);
+        const int64_t lateBy = (start + n) - theirEnd;
+        if (theirEnd == std::numeric_limits<int64_t>::min() || lateBy > 4096 + n || lateBy < -(int64_t) (2 * getSampleRate()))
+            return k;
+        k.valid = true;
+        k.broadDb = ks.broadDb.load (std::memory_order_relaxed);
+        for (int b = 0; b < numKeyBands; ++b)
+            k.bandDb[b] = ks.bandDb[b].load (std::memory_order_relaxed);
+        return k;
+    }
+
+    void resolveKeySource()
+    {
+        int slot = -1;
+        if (keySource.isNotEmpty())
+        {
+            const juce::ScopedLock sl (session->lock);
+            for (auto* other : session->members)
+                if (other != &member && other->id == keySource)
+                    slot = other->slot;
+        }
+        keySlot.store (slot);
     }
 
     void pushPass (const PassResult& r)
@@ -293,6 +361,8 @@ private:
 
     void timerCallback() override
     {
+        resolveKeySource();   // the key track may have been added or reopened since
+
         int start1, size1, start2, size2;
         const int ready = passFifo.getNumReady();
         passFifo.prepareToRead (ready, start1, size1, start2, size2);
@@ -354,8 +424,22 @@ private:
         o->setProperty ("nameUpdates", nameUpdates.load());
         o->setProperty ("saves", saves.load());
         o->setProperty ("copiedFromAnotherInstance", duplicateIds.load() > 0);
-        o->setProperty ("gainDb", std::round ((double) gain->get() * 1000.0) / 1000.0);
-        o->setProperty ("pluginGainChanges", pluginChanges.load());
+        o->setProperty ("channels", getTotalNumInputChannels());
+        o->setProperty ("monoOnStereoOut", v.main && getTotalNumInputChannels() == 1);
+        o->setProperty ("settingsChanged", changedSettings());
+        o->setProperty ("keySource", keySource);
+        o->setProperty ("keyConnected", keySlot.load() >= 0);
+        o->setProperty ("keyValid", keyValid.load());
+        auto* gr = new juce::DynamicObject();
+        gr->setProperty ("compressor", compGr.load());
+        gr->setProperty ("ducker", duckGr.load());
+        gr->setProperty ("deEsser", deEssGr.load());
+        juce::Array<juce::var> bands;
+        for (auto& b : bandGr) bands.add (b.load());
+        gr->setProperty ("bands", bands);
+        o->setProperty ("reductionDb", juce::var (gr));
+        o->setProperty ("cpuAveragePercent", std::round (cpuAvg.load() * 1000.0) / 1000.0);
+        o->setProperty ("cpuMaxPercent", std::round (cpuMax.load() * 1000.0) / 1000.0);
         o->setProperty ("sampleRate", rate.load());
         o->setProperty ("maxBlock", maxBlock.load());
         o->setProperty ("lastBlock", lastBlock.load());
@@ -406,7 +490,9 @@ private:
     juce::SharedResourcePointer<Session> session;
     Member member;
     Capture capture;
-    juce::SmoothedValue<float> smoothedGain { 1.0f };
+    params::Bindings bindings { apvts };
+    TrackProcessor dsp;
+    juce::String keySource;
     juce::AbstractFifo passFifo { 32 };
     std::array<PassResult, 32> passRing;
     std::vector<PassResult> passes;   // message thread
@@ -414,27 +500,35 @@ private:
 };
 
 //==============================================================================
-class Editor final : public juce::AudioProcessorEditor, private juce::Timer
+// The Session tab: what this instance knows about Logic, the session, its key and its last pass.
+class SessionView final : public juce::Component, private juce::Timer
 {
 public:
-    explicit Editor (Processor& p) : AudioProcessorEditor (p), proc (p)
+    explicit SessionView (Processor& p) : proc (p)
     {
-        for (auto* b : { &nudge, &reset, &resetTiming, &openFolder })
+        for (auto* b : { &resetTiming, &openFolder })
             addAndMakeVisible (*b);
-        nudge.onClick = [this] { proc.nudgeGain (1.0f); };
-        reset.onClick = [this] { proc.nudgeGain (-proc.gain->get()); };
+        addAndMakeVisible (keyLabel);
+        addAndMakeVisible (keyChoice);
+        keyLabel.setText ("Key from", juce::dontSendNotification);
+        keyChoice.onChange = [this]
+        {
+            const int i = keyChoice.getSelectedId() - 2;
+            proc.setKeySource (i >= 0 && i < (int) keyIds.size() ? keyIds[(size_t) i] : juce::String());
+        };
         resetTiming.onClick = [this] { proc.resetTiming(); };
         openFolder.onClick = [] { auto f = reportFolder(); f.createDirectory(); f.revealToUser(); };
-        setSize (560, 520);
+        refreshKeyChoice();
         startTimerHz (8);
     }
 
     void resized() override
     {
+        auto top = getLocalBounds().reduced (16, 0).removeFromTop (34).withTrimmedTop (6);
+        keyLabel.setBounds (top.removeFromLeft (70));
+        keyChoice.setBounds (top.removeFromLeft (260));
         auto row = getLocalBounds().removeFromBottom (44).reduced (10, 8);
-        const int w = row.getWidth() / 4;
-        nudge.setBounds (row.removeFromLeft (w).reduced (3, 0));
-        reset.setBounds (row.removeFromLeft (w).reduced (3, 0));
+        const int w = row.getWidth() / 2;
         resetTiming.setBounds (row.removeFromLeft (w).reduced (3, 0));
         openFolder.setBounds (row.reduced (3, 0));
     }
@@ -442,7 +536,7 @@ public:
     void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colour (0xff17131f));
-        auto area = getLocalBounds().reduced (16, 12).withTrimmedBottom (40);
+        auto area = getLocalBounds().reduced (16, 12).withTrimmedBottom (40).withTrimmedTop (30);
 
         const auto v = proc.view();
         g.setColour (juce::Colour (0xffb58cff));
@@ -473,8 +567,16 @@ public:
         lines.add ("Key timing: " + juce::String (proc.keyReady.load()) + " in time, " + juce::String (proc.keyLate.load())
                    + " late (worst " + juce::String (proc.keyMaxLate.load()) + " samples), "
                    + juce::String (proc.keyStale.load()) + " stale");
-        lines.add ("Gain: " + juce::String (std::abs (proc.gain->get()) < 0.005f ? 0.0f : proc.gain->get(), 2) + " dB, changed by Qualia "
-                   + juce::String (proc.pluginChanges.load()) + " times");
+        lines.add ("Key: " + juce::String (proc.getKeySource().isEmpty() ? "none chosen"
+                                                                         : (proc.keyValid.load() ? "arriving" : "chosen, not arriving (track idle or stopped)"))
+                   + ".  Reduction: comp " + juce::String (proc.compGr.load(), 1) + " dB, duck "
+                   + juce::String (proc.duckGr.load(), 1) + " dB, de-ess " + juce::String (proc.deEssGr.load(), 1) + " dB");
+        lines.add ("CPU: " + juce::String (proc.cpuAvg.load(), 2) + "% of the block time on average, peak "
+                   + juce::String (proc.cpuMax.load(), 1) + "%");
+        if (v.main && proc.getTotalNumInputChannels() == 1)
+            lines.add ("Warning: Qualia runs in mono on this stereo output. Remove it and insert it again.");
+        const auto changed = proc.changedSettings();
+        lines.add ("Settings: " + (changed.isEmpty() ? juce::String ("all at default (pass-through)") : changed.joinIntoString (", ")));
         lines.add ("");
 
         if (v.passes.empty())
@@ -502,10 +604,60 @@ public:
     }
 
 private:
-    void timerCallback() override { repaint(); }
+    void timerCallback() override
+    {
+        if (++ticks % 8 == 0)
+            refreshKeyChoice();
+        repaint();
+    }
+
+    void refreshKeyChoice()
+    {
+        const auto members = proc.otherMembers();
+        std::vector<juce::String> ids, names;
+        for (const auto& [id, name] : members) { ids.push_back (id); names.push_back (name); }
+        if (ids == keyIds && names == keyNames)
+            return;
+        keyIds = ids; keyNames = names;
+        keyChoice.clear (juce::dontSendNotification);
+        keyChoice.addItem ("None", 1);
+        int selected = 1;
+        for (size_t i = 0; i < ids.size(); ++i)
+        {
+            keyChoice.addItem (names[i], (int) i + 2);
+            if (ids[i] == proc.getKeySource()) selected = (int) i + 2;
+        }
+        keyChoice.setSelectedId (selected, juce::dontSendNotification);
+    }
 
     Processor& proc;
-    juce::TextButton nudge { "Gain +1 dB" }, reset { "Gain to 0" }, resetTiming { "Reset timing" }, openFolder { "Show reports" };
+    juce::Label keyLabel;
+    juce::ComboBox keyChoice;
+    std::vector<juce::String> keyIds, keyNames;
+    int ticks = 0;
+    juce::TextButton resetTiming { "Reset timing" }, openFolder { "Show reports" };
+};
+
+class Editor final : public juce::AudioProcessorEditor
+{
+public:
+    explicit Editor (Processor& p)
+        : AudioProcessorEditor (p), controls (p), session (p)
+    {
+        tabs.addTab ("Processor", juce::Colour (0xff17131f), &controls, false);
+        tabs.addTab ("Session", juce::Colour (0xff17131f), &session, false);
+        addAndMakeVisible (tabs);
+        setResizable (true, true);
+        setResizeLimits (480, 420, 1200, 1400);
+        setSize (600, 640);
+    }
+
+    void resized() override { tabs.setBounds (getLocalBounds()); }
+
+private:
+    juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
+    juce::GenericAudioProcessorEditor controls;
+    SessionView session;
 };
 
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor (*this); }

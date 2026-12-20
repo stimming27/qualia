@@ -20,14 +20,15 @@ struct Member
     int slot = -1;
 };
 
-// One cross-track key slot per instance. The audio thread writes the host position where its
-// newest published block ends; other instances compare it with their own block to see whether a
-// key from that track would arrive in time. A real key would add band levels next to this stamp.
+// One cross-track key slot per instance. After each block the audio thread writes its level,
+// broadband and in six bands (levels, not audio), then the host position where that block ends.
+// A reader checks the position to see whether the key is current for its own block.
 struct KeySlot
 {
     std::atomic<uint32_t> owner { 0 };
+    std::atomic<float> broadDb { -120.0f };
+    std::atomic<float> bandDb[6] = { -120.0f, -120.0f, -120.0f, -120.0f, -120.0f, -120.0f };
     std::atomic<int64_t> publishedEnd { std::numeric_limits<int64_t>::min() };
-    std::atomic<float> level { 0.0f };
 };
 
 class Session

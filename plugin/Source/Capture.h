@@ -87,9 +87,21 @@ public:
         const int64_t start = t.timeInSamples;
         const bool cycleOn = t.looping && t.hasLoop && t.hasPpq && t.bpm > 0.0 && t.loopEndPpq > t.loopStartPpq;
         const double samplesPerBeat = cycleOn ? 60.0 / t.bpm * sampleRate : 0.0;
-        const int64_t loopStart = cycleOn ? start + (int64_t) std::llround ((t.loopStartPpq - t.ppq) * samplesPerBeat) : 0;
-        const int64_t loopEnd   = cycleOn ? start + (int64_t) std::llround ((t.loopEndPpq   - t.ppq) * samplesPerBeat) : 0;
-        const bool atLoopStart = cycleOn && std::llabs (start - loopStart) <= 1;
+        // The Cycle boundaries in samples are worked out once per Cycle setting, so every pass, and
+        // every instance, gets the same first and end sample (rounding each block wobbled by one).
+        if (cycleOn && ! (cache.valid && same (cache.startPpq, t.loopStartPpq) && same (cache.endPpq, t.loopEndPpq)
+                          && same (cache.bpm, t.bpm) && same (cache.rate, sampleRate)))
+        {
+            cache.valid = true;
+            cache.startPpq = t.loopStartPpq; cache.endPpq = t.loopEndPpq; cache.bpm = t.bpm; cache.rate = sampleRate;
+            cache.start = start + (int64_t) std::llround ((t.loopStartPpq - t.ppq) * samplesPerBeat);
+            cache.length = (int64_t) std::llround ((t.loopEndPpq - t.loopStartPpq) * samplesPerBeat);
+        }
+        if (cycleOn && std::llabs (start - cache.start) <= 1)
+            cache.start = start;   // the host's own position at the Cycle start is exact
+        const int64_t loopStart = cycleOn ? cache.start : 0;
+        const int64_t loopEnd   = cycleOn ? cache.start + cache.length : 0;
+        const bool atLoopStart = cycleOn && start == loopStart;
 
         if (active)
         {
@@ -116,14 +128,14 @@ public:
 
             if (! active)
             {
-                if (cycleOn && blockPos < loopStart - 1 && loopStart < start + numSamples)
+                if (cycleOn && blockPos < loopStart && loopStart < start + numSamples)
                 {
                     offset = (int) (loopStart - start);   // the Cycle starts inside this block
                     continue;
                 }
                 if (cycleOn && offset > 0)
                     begin (PassKind::cycle, loopStart, true, t, sampleRate, numChannels);   // host wrapped inside the block
-                else if (cycleOn && blockPos >= loopStart - 1 && blockPos < loopEnd)
+                else if (cycleOn && blockPos >= loopStart && blockPos < loopEnd)
                     begin (PassKind::cycle, blockPos, atLoopStart, t, sampleRate, numChannels);
                 else if (! cycleOn)
                     begin (PassKind::free, blockPos, false, t, sampleRate, numChannels);
@@ -195,8 +207,16 @@ private:
         active = false;
     }
 
+    struct CycleCache
+    {
+        bool valid = false;
+        double startPpq = 0, endPpq = 0, bpm = 0, rate = 0;
+        int64_t start = 0, length = 0;
+    };
+
     bool active = false;
     int64_t expectedNext = 0;
+    CycleCache cache;
     PassResult current;
 };
 

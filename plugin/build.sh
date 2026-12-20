@@ -3,13 +3,14 @@
 # Build output goes to ~/Desktop/Qualia/build (outside the repository).
 set -euo pipefail
 here=${0:A:h}
-root=${here:h:h}
+root=${QUALIA_ROOT:-${here:h:h}}
 cmake=$(ls -d "$root"/toolchain/cmake/*/CMake.app/Contents/bin/cmake | head -1)
 build="$root/build/qualia-plugin"
 
-"$cmake" -S "$here" -B "$build" -DCMAKE_BUILD_TYPE=Release > "$root/build/configure.log"
-"$cmake" --build "$build" --target Qualia_AU spike_check -j "$(sysctl -n hw.ncpu)" > "$root/build/build.log"
+"$cmake" -S "$here" -B "$build" -DCMAKE_BUILD_TYPE=Release -DJUCE_DIR_PATH="$root/toolchain/juce/JUCE" > "$root/build/configure.log"
+"$cmake" --build "$build" --target Qualia_AU spike_check processor_check -j "$(sysctl -n hw.ncpu)" > "$root/build/build.log"
 "$build/spike_check"
+"$build/processor_check"
 
 component="$build/Qualia_artefacts/Release/AU/Qualia.component"
 codesign --force --sign - "$component"          # ad hoc signature; no Apple ID needed

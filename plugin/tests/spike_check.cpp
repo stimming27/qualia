@@ -191,6 +191,34 @@ int main()
                 "cycle off: one free pass ended by stop");
     }
 
+    // Logic in the test project: 132 bpm, 44.1 kHz, Cycle beats 4 to 32, 2048-sample blocks that
+    // wrap inside a block. Every complete pass must have the same boundaries.
+    {
+        const double sr = 44100.0, spb2 = sr * 60.0 / 132.0;
+        const int64_t ls = (int64_t) std::llround (4.0 * spb2), le = (int64_t) std::llround (32.0 * spb2);
+        Capture cap;
+        std::vector<float> buf (2048, 0.25f);
+        const float* ch[1] = { buf.data() };
+        int64_t pos = 0;
+        std::vector<PassResult> passes;
+        for (int b = 0; b < 1500; ++b)
+        {
+            Transport t;
+            t.playing = true; t.hasTime = true; t.timeInSamples = pos;
+            t.hasPpq = true; t.ppq = (double) pos / spb2; t.bpm = 132.0;
+            t.looping = true; t.hasLoop = true; t.loopStartPpq = 4.0; t.loopEndPpq = 32.0;
+            PassResult res[2];
+            const int n = cap.process (t, ch, 1, 2048, sr, false, res);
+            for (int i = 0; i < n; ++i) passes.push_back (res[i]);
+            pos += 2048;
+            if (pos >= le) pos = ls + (pos - le);
+        }
+        bool same = passes.size() >= 4;
+        for (const auto& p : passes)
+            same = same && p.complete && p.firstSample == passes[0].firstSample && p.endSample == passes[0].endSample;
+        expect (same, "Logic-like 132 bpm cycle: every pass has identical boundaries");
+    }
+
     std::printf (failures ? "\n%d check(s) failed\n" : "\nAll checks passed\n", failures);
     return failures ? 1 : 0;
 }
