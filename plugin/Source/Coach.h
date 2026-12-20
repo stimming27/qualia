@@ -13,6 +13,53 @@ namespace qualia
 
 bool startSystemDictation();                                   // Dictation.mm
 bool clipboardImagePng (std::vector<unsigned char>& out);      // Dictation.mm
+bool systemSymbolPng (const char* name, int pixels, std::vector<unsigned char>& out);   // Dictation.mm
+
+// A round icon button with a macOS symbol, tinted; falls back to a short text label.
+class IconButton final : public juce::Button
+{
+public:
+    IconButton (const char* symbol, juce::String fallbackText, juce::String tip, bool filled = false)
+        : juce::Button (tip), fallback (std::move (fallbackText)), solid (filled)
+    {
+        std::vector<unsigned char> png;
+        if (systemSymbolPng (symbol, 64, png)) icon = juce::ImageFileFormat::loadFrom (png.data(), png.size());
+        setTooltip (tip);
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    }
+
+    void paintButton (juce::Graphics& g, bool over, bool down) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (1.0f);
+        const auto violet = juce::Colour (0xff9900ff);
+        if (solid)
+        {
+            g.setColour (isEnabled() ? (down ? violet.darker (0.3f) : over ? violet.brighter (0.15f) : violet) : juce::Colour (0xff3a3344));
+            g.fillEllipse (r);
+        }
+        else if (over || down)
+        {
+            g.setColour (juce::Colours::white.withAlpha (down ? 0.16f : 0.08f));
+            g.fillEllipse (r);
+        }
+        const auto ink = solid ? juce::Colours::white : isEnabled() ? juce::Colour (0xffc9c2d6) : juce::Colours::grey;
+        g.setColour (active ? violet.brighter (0.4f) : ink);
+        if (icon.isValid())
+            g.drawImage (icon, r.reduced (r.getWidth() * 0.26f), juce::RectanglePlacement::centred, true);
+        else
+        {
+            g.setFont (juce::FontOptions (13.0f, juce::Font::bold));
+            g.drawText (fallback, r, juce::Justification::centred);
+        }
+    }
+
+    bool active = false;
+
+private:
+    juce::Image icon;
+    juce::String fallback;
+    bool solid;
+};
 
 // A file or screenshot sent with the next message. Images are scaled to at most 1568 px on the
 // long side (what Claude reads at full detail) and sent as PNG; PDFs and text files as they are.
@@ -249,10 +296,15 @@ public:
         log.setCaretVisible (false);
         log.setColour (juce::TextEditor::backgroundColourId, juce::Colour (0xff120f18));
         log.setFont (juce::FontOptions (14.0f));
-        input.setTextToShowWhenEmpty ("Ask the coach, e.g. \"the vocal gets lost in the chorus\"", juce::Colours::grey);
+        input.setTextToShowWhenEmpty ("Ask the coach...", juce::Colours::grey);
         input.onReturnKey = [this] { sendInput(); };
+        input.setColour (juce::TextEditor::backgroundColourId, juce::Colours::transparentBlack);
+        input.setColour (juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
+        input.setColour (juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
+        input.setFont (juce::FontOptions (15.0f));
+        input.setIndents (4, 7);
+        input.onFocusLost = [this] { repaint(); };
         send.onClick = [this] { sendInput(); };
-        dictate.setTooltip ("Speak instead of typing (Mac dictation). Click Send when the text looks right.");
         dictate.onClick = [this]
         {
             input.grabKeyboardFocus();
@@ -264,7 +316,6 @@ public:
                                     "then click in the prompt line and press the dictation key (or Fn twice).";
             });
         };
-        attach.setTooltip ("Add screenshots, PDFs or text files to your next message.");
         attach.onClick = [this]
         {
             chooser = std::make_unique<juce::FileChooser> ("Attach files for the coach",
@@ -278,7 +329,6 @@ public:
                                       refresh();
                                   });
         };
-        paste.setTooltip ("Attach the image on the clipboard, e.g. a screenshot taken with Cmd-Ctrl-Shift-4.");
         paste.onClick = [this]
         {
             std::vector<unsigned char> png;
@@ -306,21 +356,30 @@ public:
 
     void resized() override
     {
+        // The prompt line works like Claude's: one rounded field with + and the screenshot icon on
+        // the left, the mic and a round send button on the right. Attachments show above it.
         auto r = getLocalBounds().reduced (12);
-        auto bottom = r.removeFromBottom (32);
-        send.setBounds (bottom.removeFromRight (70));
-        bottom.removeFromRight (6);
-        dictate.setBounds (bottom.removeFromRight (80));
-        bottom.removeFromRight (6);
-        input.setBounds (bottom);
-        r.removeFromBottom (6);
-        auto fileRow = r.removeFromBottom (26);
-        attach.setBounds (fileRow.removeFromLeft (80));
-        fileRow.removeFromLeft (6);
-        paste.setBounds (fileRow.removeFromLeft (130));
-        fileRow.removeFromLeft (6);
-        clearFiles.setBounds (fileRow.removeFromRight (state.pending.empty() ? 0 : 60));
-        files.setBounds (fileRow);
+        pill = r.removeFromBottom (44);
+        auto inside = pill.reduced (6, 6);
+        attach.setBounds (inside.removeFromLeft (32));
+        inside.removeFromLeft (2);
+        paste.setBounds (inside.removeFromLeft (32));
+        inside.removeFromLeft (6);
+        send.setBounds (inside.removeFromRight (32));
+        inside.removeFromRight (4);
+        dictate.setBounds (inside.removeFromRight (32));
+        inside.removeFromRight (6);
+        input.setBounds (inside);
+        const bool showFiles = ! state.pending.empty() || note.isNotEmpty();
+        files.setVisible (showFiles);
+        clearFiles.setVisible (! state.pending.empty());
+        if (showFiles)
+        {
+            r.removeFromBottom (4);
+            auto fileRow = r.removeFromBottom (24);
+            clearFiles.setBounds (fileRow.removeFromRight (state.pending.empty() ? 0 : 60));
+            files.setBounds (fileRow);
+        }
         r.removeFromBottom (8);
         auto buttons = r.removeFromBottom (30);
         apply.setBounds (buttons.removeFromLeft (110));
@@ -334,7 +393,15 @@ public:
         log.setBounds (r);
     }
 
-    void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff17131f)); }
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xff17131f));
+        const auto p = pill.toFloat().reduced (0.5f);
+        g.setColour (juce::Colour (0xff221c2c));
+        g.fillRoundedRectangle (p, 14.0f);
+        g.setColour (input.hasKeyboardFocus (false) ? juce::Colour (0xff9900ff).withAlpha (0.7f) : juce::Colour (0xff4a4256));
+        g.drawRoundedRectangle (p, 14.0f, 1.0f);
+    }
 
 private:
     void sendInput()
@@ -425,7 +492,11 @@ private:
                                                      : names.isEmpty() ? juce::Colours::grey : juce::Colour (0xffd9c6ff));
         files.setText (fileText, juce::dontSendNotification);
         files.setTooltip (fileText);
-        if ((int) state.pending.size() != shownFiles) { shownFiles = (int) state.pending.size(); resized(); }
+        if ((int) state.pending.size() != shownFiles || note != shownNote)
+        {
+            shownFiles = (int) state.pending.size(); shownNote = note;
+            resized(); repaint();
+        }
         status.setText (state.busy ? "The coach is thinking..." : pending ? "A change set is waiting for you." : dictationHint,
                         juce::dontSendNotification);
     }
@@ -436,11 +507,17 @@ private:
     juce::TextEditor log, input;
     juce::String dictationHint, note;
     int shownFiles = -1;
+    juce::String shownNote;
+    juce::Rectangle<int> pill;
     std::unique_ptr<juce::FileChooser> chooser;
-    juce::TextButton attach { "Attach..." }, paste { "Paste screenshot" }, clearFiles { "Clear" };
+    IconButton attach { "plus", "+", "Attach screenshots, PDFs or text files" },
+               paste { "camera.viewfinder", "Shot", "Attach the screenshot on the clipboard (take it with Cmd-Ctrl-Shift-4)" },
+               dictate { "mic", "Mic", "Dictate: speak instead of typing (Mac dictation)" },
+               send { "arrow.up", "Send", "Send", true };
+    juce::TextButton clearFiles { "Clear" };
     juce::Label files;
-    juce::TextButton dictate { "Dictate" };
-    juce::TextButton send { "Send" }, apply { "Apply changes" }, reject { "Reject" }, undo { "Undo last set" };
+
+    juce::TextButton apply { "Apply changes" }, reject { "Reject" }, undo { "Undo last set" };
     juce::Label status;
 };
 
