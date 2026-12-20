@@ -74,3 +74,22 @@ then run:
 ```bash
 python3 plugin/tools/summarize_reports.py
 ```
+
+## Phase 4: measuring the whole mix (in progress)
+
+- Every instance hands its processed audio to one shared analysis thread (`Session.h`), through a
+  lock-free ring per instance. In real time a full ring drops audio and counts it
+  (`analysisDroppedSamples`); in an offline bounce the audio thread waits instead.
+- `Analysis.h` cuts audio into 100 ms frames on the host timeline, so frames from every track line
+  up. Per frame: K-weighted energy (BS.1770), sample and true peak (4x), 24 critical bands, stereo
+  sums. From frames: integrated loudness, loudness range, max short-term and momentary loudness,
+  crest factor, correlation, side-to-mid, sibilance, masking between every pair of tracks, each
+  track's estimated gain into the mix (non-negative least squares on the mix's bands), and what
+  changed since the previous pass over the same area.
+- When a pass over the Cycle finishes, the Stereo Out instance analyses every track's frames for
+  that pass and writes `~/Library/Application Support/Qualia/Spike/sessions/<id>.json`. The latest
+  analysis is saved with the project and comes back on reopen.
+- Track names: Logic does not send a name to every instance. The name used is Logic's, else one
+  typed in the Session tab, else the one saved with the project (`nameSource` in the report).
+- `tests/analysis_check.cpp` checks loudness against EBU test signals, true peak, bands, frame
+  alignment, masking, gain recovery and the hidden 3 dB vocal drop in a synthetic song.

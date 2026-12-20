@@ -6,7 +6,9 @@
 #include <juce_core/juce_core.h>
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <vector>
+#include "Analysis.h"
 
 namespace qualia
 {
@@ -31,12 +33,116 @@ struct KeySlot
     std::atomic<int64_t> publishedEnd { std::numeric_limits<int64_t>::min() };
 };
 
+// Audio handed from an instance's audio thread to the shared analysis thread: fixed-size chunks
+// in a lock-free single-producer, single-consumer ring. A full ring drops audio and counts it.
+struct Chunk
+{
+    static constexpr int capacity = 512;
+    int64_t start = 0;
+    int samples = 0;
+    float data[2][capacity] {};
+};
+
+class AnalysisSink
+{
+public:
+    explicit AnalysisSink (Member& m) : member (m) {}
+
+    // Message thread (prepareToPlay). Takes the session lock so the analysis thread is not inside.
+    void prepare (double rate, int numChannels, juce::CriticalSection& sessionLock)
+    {
+        const juce::ScopedLock sl (sessionLock);
+        sampleRate = rate;
+        channels = juce::jlimit (1, 2, numChannels);
+        analyzer.prepare (rate, channels);
+        fifo.reset();
+        const juce::ScopedLock fl (framesLock);
+        frames.clear();
+    }
+
+    // Audio thread.
+    // When the host renders offline (a bounce, faster than real time) there is no deadline, so a
+    // full ring waits for the analysis thread instead of dropping audio.
+    void push (int64_t start, const float* const* data, int numChannels, int n, bool offline) noexcept
+    {
+        for (int offset = 0; offset < n; offset += Chunk::capacity)
+        {
+            const int len = juce::jmin (Chunk::capacity, n - offset);
+            int s1, z1, s2, z2;
+            for (int tries = 0; offline && fifo.getFreeSpace() == 0 && tries < 5000; ++tries)
+                juce::Thread::sleep (1);
+            fifo.prepareToWrite (1, s1, z1, s2, z2);
+            if (z1 + z2 == 0) { dropped.fetch_add (len, std::memory_order_relaxed); continue; }
+            auto& c = ring[(size_t) (z1 > 0 ? s1 : s2)];
+            c.start = start + offset;
+            c.samples = len;
+            for (int ch = 0; ch < 2; ++ch)
+                std::memcpy (c.data[ch], data[juce::jmin (ch, numChannels - 1)] + offset, sizeof (float) * (size_t) len);
+            fifo.finishedWrite (1);
+        }
+    }
+
+    // Analysis thread, under the session lock.
+    void drain (double nowMs)
+    {
+        std::vector<analysis::Frame> out;
+        int s1, z1, s2, z2;
+        const int ready = fifo.getNumReady();
+        fifo.prepareToRead (ready, s1, z1, s2, z2);
+        auto feed = [&] (int from, int count)
+        {
+            for (int i = from; i < from + count; ++i)
+            {
+                const auto& c = ring[(size_t) i];
+                const float* ptr[2] = { c.data[0], c.data[1] };
+                analyzer.feed (c.start, ptr, c.samples, out);
+            }
+        };
+        feed (s1, z1); feed (s2, z2);
+        fifo.finishedRead (z1 + z2);
+        if (z1 + z2 > 0) lastAudioMs = nowMs;
+        else if (nowMs - lastAudioMs > 250.0) analyzer.flush (out);   // playback stopped: close the last frame
+        if (out.empty()) return;
+        const juce::ScopedLock fl (framesLock);
+        for (auto& f : out) frames[f.index] = f;   // a repeated Cycle replaces the older frames
+        while (frames.size() > 12000) frames.erase (frames.begin());   // keep about 20 minutes
+    }
+
+    // Message thread: frames with index in [first, last].
+    std::vector<analysis::Frame> framesBetween (int64_t first, int64_t last) const
+    {
+        std::vector<analysis::Frame> v;
+        const juce::ScopedLock fl (framesLock);
+        for (auto it = frames.lower_bound (first); it != frames.end() && it->first <= last; ++it)
+            v.push_back (it->second);
+        return v;
+    }
+
+    int64_t frameLength() const { return analyzer.getFrameLength(); }
+
+    Member& member;
+    std::atomic<int64_t> dropped { 0 };
+
+private:
+    juce::AbstractFifo fifo { 256 };
+    std::array<Chunk, 256> ring;   // about 2.7 s at 48 kHz
+    analysis::FrameAnalyzer analyzer;
+    double sampleRate = 48000.0, lastAudioMs = 0.0;
+    int channels = 2;
+    juce::CriticalSection framesLock;
+    std::map<int64_t, analysis::Frame> frames;
+};
+
 class Session
 {
 public:
     static constexpr int maxSlots = 256;
 
-    Session() : createdAt (juce::Time::getCurrentTime()) {}
+    Session() : createdAt (juce::Time::getCurrentTime()) { worker.startThread (juce::Thread::Priority::low); }
+    ~Session() { worker.stopThread (2000); }
+
+    void addSink (AnalysisSink* s)    { const juce::ScopedLock sl (lock); sinks.push_back (s); }
+    void removeSink (AnalysisSink* s) { const juce::ScopedLock sl (lock); sinks.erase (std::remove (sinks.begin(), sinks.end(), s), sinks.end()); }
 
     int join (Member* m)
     {
@@ -64,8 +170,31 @@ public:
 
     juce::CriticalSection lock;
     std::vector<Member*> members;   // guarded by lock
+    std::vector<AnalysisSink*> sinks;   // guarded by lock
     KeySlot slots[maxSlots];
     const juce::Time createdAt;
+
+private:
+    // The one analysis thread for every instance in the process. It never touches audio threads.
+    struct Worker final : juce::Thread
+    {
+        explicit Worker (Session& s) : Thread ("Qualia analysis"), session (s) {}
+        void run() override
+        {
+            while (! threadShouldExit())
+            {
+                {
+                    const juce::ScopedLock sl (session.lock);
+                    const double now = juce::Time::getMillisecondCounterHiRes();
+                    for (auto* s : session.sinks)
+                        s->drain (now);
+                }
+                wait (10);
+            }
+        }
+        Session& session;
+    };
+    Worker worker { *this };
 };
 
 } // namespace qualia

@@ -8,6 +8,7 @@
 #include "Capture.h"
 #include "Session.h"
 #include "Params.h"
+#include "MixAnalysis.h"
 
 using namespace qualia;
 
@@ -48,12 +49,14 @@ public:
     {
         member.id = juce::Uuid().toDashedString();
         member.slot = session->join (&member);
+        session->addSink (&sink);
         startTimerHz (2);
     }
 
     ~Processor() override
     {
         stopTimer();
+        session->removeSink (&sink);
         session->leave (&member);   // the last report stays as it was while the instance ran
     }
 
@@ -64,6 +67,7 @@ public:
         rate.store (sampleRate);
         maxBlock.store (maximumBlockSize);
         dsp.prepare (sampleRate, juce::jmax (1, getTotalNumInputChannels()));
+        sink.prepare (sampleRate, juce::jmax (1, getTotalNumInputChannels()), session->lock);
         setLatencySamples (dsp.latencySamples());
     }
 
@@ -114,6 +118,9 @@ public:
         KeyOutput keyOut;
         Meters m;
         dsp.process (buffer.getArrayOfWritePointers(), channels, n, bindings.read(), key, keyOut, m);
+        // Hand the processed audio to the analysis thread, stamped with its host position.
+        if (rolling && channels > 0)
+            sink.push (t.timeInSamples, buffer.getArrayOfReadPointers(), channels, n, isNonRealtime());
         if (rolling && member.slot >= 0)
         {
             auto& slot = session->slots[member.slot];
@@ -151,14 +158,29 @@ public:
     // Logic passes the track name through the AU context name, also after a rename.
     void updateTrackProperties (const TrackProperties& props) override
     {
-        const juce::ScopedLock sl (session->lock);
-        if (props.name)
         {
-            member.trackName = *props.name;
-            member.main = looksLikeMain (member.trackName);
+            const juce::ScopedLock sl (session->lock);
+            if (props.name)
+                hostName = *props.name;
         }
         ++nameUpdates;
+        applyName();
     }
+
+    // Logic does not send a name to every instance (often copies on mono tracks). The name used is
+    // the one from Logic; otherwise one typed in the Session tab; otherwise the one saved last time.
+    void applyName()
+    {
+        const juce::ScopedLock sl (session->lock);
+        juce::String name = hostName.isNotEmpty() ? hostName : userName.isNotEmpty() ? userName : restoredTrackName;
+        nameSource = hostName.isNotEmpty() ? "logic" : userName.isNotEmpty() ? "typed" : restoredTrackName.isNotEmpty() ? "saved" : "none";
+        member.trackName = name;
+        member.main = looksLikeMain (name);
+    }
+
+    void setUserName (const juce::String& n) { { const juce::ScopedLock sl (session->lock); userName = n.trim(); } applyName(); }
+    juce::String getUserName() const { const juce::ScopedLock sl (session->lock); return userName; }
+    juce::String getNameSource() const { const juce::ScopedLock sl (session->lock); return nameSource; }
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -178,8 +200,11 @@ public:
             const juce::ScopedLock sl (session->lock);
             xml.setAttribute ("id", member.id);
             xml.setAttribute ("trackName", member.trackName);
+            xml.setAttribute ("userName", userName);
         }
         xml.setAttribute ("keySource", keySource);
+        if (latestAnalysisJson.isNotEmpty())
+            xml.createNewChildElement ("LastAnalysis")->addTextElement (latestAnalysisJson);
         xml.addChildElement (apvts.copyState().createXml().release());
         xml.setAttribute ("savedAt", juce::Time::getCurrentTime().toISO8601 (true));
         ++saves;
@@ -208,8 +233,24 @@ public:
             if (auto* tree = xml->getChildByName (apvts.state.getType()))
                 apvts.replaceState (juce::ValueTree::fromXml (*tree));
             setKeySource (xml->getStringAttribute ("keySource"));
+            if (auto* last = xml->getChildByName ("LastAnalysis"))
+            {
+                latestAnalysisJson = last->getAllSubText();
+                const auto parsed = juce::JSON::parse (latestAnalysisJson);
+                if (parsed.isObject())
+                {
+                    analyses.clear();
+                    analyses.push_back (json::fromVar (parsed));
+                    analysisRestored = true;
+                }
+            }
             restoredFrom = xml->getStringAttribute ("savedAt");
             restoredTrackName = xml->getStringAttribute ("trackName");
+            {
+                const juce::ScopedLock sl (session->lock);
+                userName = xml->getStringAttribute ("userName");
+            }
+            applyName();
         }
     }
 
@@ -294,6 +335,7 @@ public:
     std::atomic<int> lastBlock { 0 }, maxBlock { 0 };
     std::atomic<int64_t> keyReady { 0 }, keyLate { 0 }, keyStale { 0 }, keyChecks { 0 }, keyMaxLate { 0 }, keyMaxLead { 0 };
     std::atomic<int> nameUpdates { 0 }, saves { 0 }, duplicateIds { 0 };
+    juce::String hostName, userName, nameSource { "none" };   // guarded by session->lock
 
 private:
     // Would a key published by each other track already cover this block? Compares the host
@@ -371,8 +413,121 @@ private:
         passFifo.finishedRead (size1 + size2);
         while (passes.size() > 20)
             passes.erase (passes.begin());
+        if (ready > 0)
+            lastPassArrivedMs = juce::Time::getMillisecondCounterHiRes();
+        analyseLatestPass();
         writeReport();
     }
+
+    // Main instance only: once a complete pass over the Cycle has finished and the analysis
+    // thread has caught up, gather every track's frames for that pass and analyse them together.
+    void analyseLatestPass()
+    {
+        if (! isMain() || passes.empty())
+            return;
+        const PassResult* latest = nullptr;
+        for (auto it = passes.rbegin(); it != passes.rend(); ++it)
+            if (it->complete || (it->kind == PassKind::free && it->m.samples > (int64_t) (getSampleRate() * 2)))
+            { latest = &*it; break; }
+        if (latest == nullptr || latest->firstSample * 1000 + latest->endSample == lastAnalysedKey)
+            return;
+        if (juce::Time::getMillisecondCounterHiRes() - lastPassArrivedMs < 600.0)
+            return;   // let the analysis thread finish the last frames
+        lastAnalysedKey = latest->firstSample * 1000 + latest->endSample;
+
+        const int64_t fl = sink.frameLength();
+        const int64_t first = latest->firstSample / fl, last = (latest->endSample - 1) / fl;
+        struct Source { AnalysisSink* sink; std::string id, name; bool main; };
+        std::vector<Source> sources;
+        {
+            const juce::ScopedLock sl (session->lock);
+            for (auto* other : session->sinks)
+            {
+                const auto& mb = other->member;
+                const auto name = mb.trackName.isNotEmpty() ? mb.trackName : "Unnamed track " + mb.id.substring (0, 4);
+                sources.push_back ({ other, mb.id.toStdString(), name.toStdString(), mb.main && other == &sink });
+            }
+        }
+        std::vector<analysis::TrackFrames> tracks;
+        const analysis::TrackFrames* mixFrames = nullptr;
+        for (const auto& src : sources)
+        {
+            auto frames = src.sink->framesBetween (first, last);
+            if (std::none_of (frames.begin(), frames.end(), [] (const analysis::Frame& f) { return analysis::active (f); }))
+                continue;   // silent or idle in this pass
+            tracks.push_back ({ src.id, src.name, src.main, std::move (frames) });
+        }
+        for (const auto& t : tracks) if (t.main) mixFrames = &t;
+
+        PassAnalysis a;
+        a.firstSample = latest->firstSample; a.endSample = latest->endSample;
+        a.sampleRate = getSampleRate(); a.offline = latest->offline;
+        a.analysedAt = juce::Time::getCurrentTime().toISO8601 (true);
+        for (const auto& t : tracks)
+            a.tracks.push_back (analysis::summarize (t.id, t.name, t.main, t.frames));
+        a.conflicts = analysis::findConflicts (tracks, 20);
+        if (mixFrames != nullptr)
+            a.contributions = analysis::estimateContributions (tracks, *mixFrames, &a.contributionFitError);
+
+        // Compare with the previous pass over the same area.
+        for (auto it = analyses.rbegin(); it != analyses.rend(); ++it)
+            if (it->firstSample == a.firstSample && it->endSample == a.endSample)
+            {
+                a.changes = analysis::comparePasses (it->tracks, a.tracks, it->contributions, a.contributions, 1.0);
+                a.comparedWithPass = 1;
+                break;
+            }
+
+        analyses.push_back (std::move (a));
+        while (analyses.size() > 8)
+            analyses.erase (analyses.begin());
+        analysisRestored = false;
+        latestAnalysisJson = juce::JSON::toString (json::toVar (analyses.back()), true);
+        auto file = reportFolder().getChildFile ("sessions").getChildFile (member.id + ".json");
+        file.getParentDirectory().createDirectory();
+        file.replaceWithText (juce::JSON::toString (json::toVar (analyses.back())));
+    }
+
+public:
+    // Plain-language lines about the latest analysis, for the window.
+    juce::StringArray analysisLines() const
+    {
+        juce::StringArray out;
+        if (analyses.empty())
+        {
+            out.add (isMain() ? "Mix analysis: play the Cycle area once to measure every track."
+                              : "Mix analysis: done by the Qualia on Stereo Out.");
+            return out;
+        }
+        const auto& a = analyses.back();
+        const double sr = a.sampleRate > 0 ? a.sampleRate : 48000.0;
+        juce::String head = analysisRestored ? "Last analysis (saved with the project): " : "Last analysis: ";
+        head << juce::String ((double) a.firstSample / sr, 1) << " to " << juce::String ((double) a.endSample / sr, 1) << " s, "
+             << (int) a.tracks.size() - (a.mix() ? 1 : 0) << " tracks";
+        out.add (head);
+        if (const auto* m = a.mix())
+            out.add ("  Mix: " + juce::String (m->loud.integrated, 1) + " LUFS, range " + juce::String (m->loud.range, 1)
+                     + " LU, true peak " + juce::String (m->truePeakDb, 1) + " dB");
+        for (size_t i = 0; i < a.conflicts.size() && i < 3; ++i)
+        {
+            const auto& c = a.conflicts[i];
+            out.add ("  " + juce::String (c.masker) + " covers " + juce::String (c.target) + " at "
+                     + juce::String (juce::roundToInt (c.lowHz)) + " to " + juce::String (juce::roundToInt (c.highHz)) + " Hz, "
+                     + juce::String (juce::roundToInt (c.share * 100)) + "% of the time");
+        }
+        if (a.comparedWithPass)
+        {
+            if (a.changes.empty()) out.add ("  Since the last pass: no level changes of 1 dB or more");
+            for (size_t i = 0; i < a.changes.size() && i < 3; ++i)
+                out.add ("  Since the last pass: " + juce::String (a.changes[i].name) + " "
+                         + juce::String (a.changes[i].deltaDb, 1) + " dB (" + juce::String (a.changes[i].what) + ")");
+        }
+        return out;
+    }
+
+    bool isMain() const { const juce::ScopedLock sl (session->lock); return member.main; }
+
+private:
 
     static juce::var passVar (const PassResult& p)
     {
@@ -422,6 +577,7 @@ private:
         o->setProperty ("restoredFromSave", v.restoredFrom);
         o->setProperty ("restoredTrackName", v.restoredTrackName);
         o->setProperty ("nameUpdates", nameUpdates.load());
+        o->setProperty ("nameSource", getNameSource());
         o->setProperty ("saves", saves.load());
         o->setProperty ("copiedFromAnotherInstance", duplicateIds.load() > 0);
         o->setProperty ("channels", getTotalNumInputChannels());
@@ -438,6 +594,10 @@ private:
         for (auto& b : bandGr) bands.add (b.load());
         gr->setProperty ("bands", bands);
         o->setProperty ("reductionDb", juce::var (gr));
+        o->setProperty ("analysisDroppedSamples", (juce::int64) sink.dropped.load());
+        o->setProperty ("analysesKept", (int) analyses.size());
+        o->setProperty ("lastAnalysisRestoredFromSave", analysisRestored);
+        o->setProperty ("lastAnalysisAt", analyses.empty() ? juce::var() : juce::var (analyses.back().analysedAt));
         o->setProperty ("cpuAveragePercent", std::round (cpuAvg.load() * 1000.0) / 1000.0);
         o->setProperty ("cpuMaxPercent", std::round (cpuMax.load() * 1000.0) / 1000.0);
         o->setProperty ("sampleRate", rate.load());
@@ -489,6 +649,12 @@ private:
 
     juce::SharedResourcePointer<Session> session;
     Member member;
+    AnalysisSink sink { member };
+    std::vector<PassAnalysis> analyses;   // message thread
+    juce::String latestAnalysisJson;
+    bool analysisRestored = false;
+    int64_t lastAnalysedKey = -1;
+    double lastPassArrivedMs = 0;
     Capture capture;
     params::Bindings bindings { apvts };
     TrackProcessor dsp;
@@ -538,8 +704,9 @@ public:
     }
 
 private:
-    void nudge (int direction)
+    void nudge (int step)
     {
+        const float direction = (float) step;
         auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (&param);
         if (ranged == nullptr) return;
         const auto range = ranged->getNormalisableRange();
@@ -656,6 +823,12 @@ public:
             addAndMakeVisible (*b);
         addAndMakeVisible (keyLabel);
         addAndMakeVisible (keyChoice);
+        addAndMakeVisible (nameLabel);
+        addAndMakeVisible (nameField);
+        nameLabel.setText ("Name", juce::dontSendNotification);
+        nameField.setTextToShowWhenEmpty ("only if Logic sends none", juce::Colours::grey);
+        nameField.setText (proc.getUserName(), false);
+        nameField.onReturnKey = nameField.onFocusLost = [this] { proc.setUserName (nameField.getText()); refreshKeyChoice(); };
         keyLabel.setText ("Key from", juce::dontSendNotification);
         keyChoice.onChange = [this]
         {
@@ -672,7 +845,10 @@ public:
     {
         auto top = getLocalBounds().reduced (16, 0).removeFromTop (34).withTrimmedTop (6);
         keyLabel.setBounds (top.removeFromLeft (70));
-        keyChoice.setBounds (top.removeFromLeft (260));
+        keyChoice.setBounds (top.removeFromLeft (200));
+        top.removeFromLeft (12);
+        nameLabel.setBounds (top.removeFromLeft (48));
+        nameField.setBounds (top.removeFromLeft (180));
         auto row = getLocalBounds().removeFromBottom (44).reduced (10, 8);
         const int w = row.getWidth() / 2;
         resetTiming.setBounds (row.removeFromLeft (w).reduced (3, 0));
@@ -692,7 +868,7 @@ public:
 
         juce::StringArray lines;
         lines.add ("Track: " + (v.trackName.isEmpty() ? juce::String ("(Logic has not sent a name)") : v.trackName)
-                   + "   name updates: " + juce::String (proc.nameUpdates.load()));
+                   + "   (name from " + proc.getNameSource() + ", updates: " + juce::String (proc.nameUpdates.load()) + ")");
         lines.add ("Session: " + juce::String (v.sessionMembers) + " Qualia in this process (pid "
                    + juce::String (v.pid) + ", session " + v.sessionAddress + ")");
         lines.add ("Others: " + (v.others.isEmpty() ? juce::String ("none") : v.others.joinIntoString (", ")));
@@ -741,6 +917,7 @@ public:
             lines.add ("  " + juce::String ((int) v.passes.size()) + " passes kept");
         }
         lines.add ("");
+        lines.addArray (proc.analysisLines());
         lines.add ("Report: " + (v.reportPath.isEmpty() ? juce::String ("not written yet") : v.reportPath));
 
         g.setColour (juce::Colours::white);
@@ -779,6 +956,8 @@ private:
     Processor& proc;
     juce::Label keyLabel;
     juce::ComboBox keyChoice;
+    juce::Label nameLabel;
+    juce::TextEditor nameField;
     std::vector<juce::String> keyIds, keyNames;
     int ticks = 0;
     juce::TextButton resetTiming { "Reset timing" }, openFolder { "Show reports" };

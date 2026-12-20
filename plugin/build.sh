@@ -8,9 +8,10 @@ cmake=$(ls -d "$root"/toolchain/cmake/*/CMake.app/Contents/bin/cmake | head -1)
 build="$root/build/qualia-plugin"
 
 "$cmake" -S "$here" -B "$build" -DCMAKE_BUILD_TYPE=Release -DJUCE_DIR_PATH="$root/toolchain/juce/JUCE" > "$root/build/configure.log"
-"$cmake" --build "$build" --target Qualia_AU spike_check processor_check -j "$(sysctl -n hw.ncpu)" > "$root/build/build.log"
+"$cmake" --build "$build" --target Qualia_AU spike_check processor_check analysis_check -j "$(sysctl -n hw.ncpu)" > "$root/build/build.log"
 "$build/spike_check"
 "$build/processor_check"
+"$build/analysis_check"
 
 component="$build/Qualia_artefacts/Release/AU/Qualia.component"
 codesign --force --sign - "$component"          # ad hoc signature; no Apple ID needed

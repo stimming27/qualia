@@ -73,7 +73,7 @@ static AudioUnit open (const char* name, CFPropertyListRef state = nullptr)
 
     AudioStreamBasicDescription fmt {};
     fmt.mSampleRate = rate; fmt.mFormatID = kAudioFormatLinearPCM;
-    fmt.mFormatFlags = kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved;
+    fmt.mFormatFlags = (UInt32) kAudioFormatFlagsNativeFloatPacked | (UInt32) kAudioFormatFlagIsNonInterleaved;
     fmt.mBytesPerPacket = 4; fmt.mFramesPerPacket = 1; fmt.mBytesPerFrame = 4; fmt.mChannelsPerFrame = 2; fmt.mBitsPerChannel = 32;
     AudioUnitSetProperty (u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt);
     AudioUnitSetProperty (u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &fmt, sizeof fmt);
@@ -128,6 +128,10 @@ int main()
         const int myPid = (int) getpid();
 
         AudioUnit vocal = open ("Vocal"), out = open ("Stereo Out");
+        // Render as an offline bounce does: faster than real time, so analysis must not drop audio.
+        UInt32 offline = 1;
+        for (AudioUnit u : { vocal, out })
+            AudioUnitSetProperty (u, kAudioUnitProperty_OfflineRender, kAudioUnitScope_Global, 0, &offline, sizeof offline);
         pump (0.3);
 
         // Play the Cycle (beats 4 to 8, two seconds) three times; Logic-style split at the Cycle end.
@@ -160,6 +164,13 @@ int main()
         AudioUnitUninitialize (vocal);
         AudioComponentInstanceDispose (vocal);
         AudioUnit reopened = open ("Vocal", state);
+        // Reopen Stereo Out too: its saved state must bring back the last mix analysis.
+        CFPropertyListRef outState = nullptr;
+        size = sizeof outState;
+        AudioUnitGetProperty (out, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &outState, &size);
+        AudioUnitUninitialize (out);
+        AudioComponentInstanceDispose (out);
+        out = open ("Stereo Out", outState);
         pump (1.5);
 
         NSArray* files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil];
@@ -172,6 +183,8 @@ int main()
             std::printf ("\n%s  track=%s main=%d session=%s members=%d closing=%d restored=%s\n",
                          [f UTF8String], [j[@"trackName"] UTF8String], [j[@"main"] intValue], [j[@"session"] UTF8String],
                          [j[@"sessionMembers"] intValue], [j[@"closing"] intValue], [[j[@"restoredFromSave"] description] UTF8String]);
+            std::printf ("  analyses kept %d, restored from save %d, analysed at %s\n", [j[@"analysesKept"] intValue],
+                         [j[@"lastAnalysisRestoredFromSave"] intValue], [[j[@"lastAnalysisAt"] description] UTF8String]);
             std::printf ("  key timing %s\n", [[j[@"keyTiming"] description] UTF8String]);
             for (NSDictionary* p in j[@"passes"])
             {

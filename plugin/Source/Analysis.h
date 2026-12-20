@@ -1,0 +1,549 @@
+// Measurement engine for Phase 4. Plain C++ with no JUCE dependency, so
+// tests/analysis_check.cpp can check it against known signals.
+//
+// Every instance cuts its audio into 100 ms frames on the host timeline (frame k covers host
+// samples [k * frameLength, (k + 1) * frameLength)), so frames from different tracks line up.
+// For each frame it keeps K-weighted energy per channel (ITU-R BS.1770 / EBU R128), sample and
+// true peak (4x oversampled), energy in 24 critical bands, and stereo correlation. Everything
+// else (loudness, loudness range, tonal balance, masking between tracks, each track's share of
+// the mix, and what changed between passes) is worked out from frames.
+//
+// The FrameAnalyzer runs on the shared analysis thread, never on the audio thread.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace qualia::analysis
+{
+
+constexpr int analysisVersion = 1;
+constexpr int numBands = 24;
+
+// Critical-band (Bark) centres and widths in Hz.
+constexpr double bandCentre[numBands] = { 50, 150, 250, 350, 450, 570, 700, 840, 1000, 1170, 1370, 1600,
+                                          1850, 2150, 2500, 2900, 3400, 4000, 4800, 5800, 7000, 8500, 10500, 13500 };
+constexpr double bandWidth[numBands] = { 100, 100, 100, 100, 110, 120, 140, 150, 160, 190, 210, 240,
+                                         280, 320, 380, 450, 550, 700, 900, 1100, 1300, 1800, 2500, 3500 };
+
+inline double powerDb (double p) { return p > 1e-20 ? 10.0 * std::log10 (p) : -200.0; }
+
+//==============================================================================
+struct Biquad
+{
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+    inline double process (double x) noexcept
+    {
+        const double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return y;
+    }
+};
+
+// BS.1770 K-weighting: a high shelf then a high-pass, designed for any sample rate.
+inline void kWeighting (double fs, Biquad& shelf, Biquad& highPass)
+{
+    {
+        const double G = 3.999843853973347, f0 = 1681.974450955533, Q = 0.7071752369554196;
+        const double K = std::tan (M_PI * f0 / fs), Vh = std::pow (10.0, G / 20.0), Vb = std::pow (Vh, 0.4996667741545416);
+        const double a0 = 1.0 + K / Q + K * K;
+        shelf = { (Vh + Vb * K / Q + K * K) / a0, 2.0 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0,
+                  2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0 };
+    }
+    {
+        const double f0 = 38.13547087602444, Q = 0.5003270373238773;
+        const double K = std::tan (M_PI * f0 / fs), a0 = 1.0 + K / Q + K * K;
+        highPass = { 1.0, -2.0, 1.0, 2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0 };
+    }
+}
+
+inline Biquad bandPass (double fc, double q, double fs)
+{
+    fc = std::min (fc, fs * 0.45);
+    const double w = 2.0 * M_PI * fc / fs, alpha = std::sin (w) / (2.0 * q), a0 = 1.0 + alpha;
+    return { alpha / a0, 0.0, -alpha / a0, -2.0 * std::cos (w) / a0, (1.0 - alpha) / a0 };
+}
+
+//==============================================================================
+// 4x oversampling interpolator for true peak: windowed-sinc polyphase FIR, 12 taps per phase.
+class TruePeak
+{
+public:
+    void prepare()
+    {
+        for (int p = 0; p < 4; ++p)
+            for (int k = 0; k < taps; ++k)
+            {
+                const double t = (double) (k - taps / 2 + 1) - p / 4.0;   // distance from the output point
+                const double x = M_PI * t;
+                const double sinc = std::fabs (t) < 1e-12 ? 1.0 : std::sin (x) / x;
+                const double n = (k + 1.0 - p / 4.0) / taps;               // Hann window over the span
+                const double win = 0.5 - 0.5 * std::cos (2.0 * M_PI * std::clamp (n, 0.0, 1.0));
+                coeff[p][k] = sinc * win;
+            }
+        for (int p = 0; p < 4; ++p)   // unity gain at DC for every phase
+        {
+            double s = 0;
+            for (int k = 0; k < taps; ++k) s += coeff[p][k];
+            for (int k = 0; k < taps; ++k) coeff[p][k] /= s;
+        }
+        history.fill (0.0);
+        pos = 0;
+    }
+
+    // Returns the largest absolute interpolated value around the newest sample.
+    inline double push (double x) noexcept
+    {
+        history[(size_t) pos] = x;
+        pos = (pos + 1) % taps;
+        double best = 0;
+        for (int p = 0; p < 4; ++p)
+        {
+            double y = 0;
+            for (int k = 0; k < taps; ++k)
+                y += coeff[p][k] * history[(size_t) ((pos + k) % taps)];
+            best = std::max (best, std::fabs (y));
+        }
+        return best;
+    }
+
+private:
+    static constexpr int taps = 12;
+    double coeff[4][taps] {};
+    std::array<double, taps> history {};
+    int pos = 0;
+};
+
+//==============================================================================
+struct Frame
+{
+    int64_t index = 0;            // host frame number: covers [index * length, (index + 1) * length)
+    int samples = 0;              // samples actually measured (fewer for the first or last frame)
+    int channels = 0;
+    double kEnergy[2] {};         // mean square after K-weighting, per channel
+    double peak = 0, truePeak = 0;
+    double band[numBands] {};     // mean square per critical band, mono sum
+    double sumL2 = 0, sumR2 = 0, sumLR = 0;   // for correlation and width
+
+    double meanSquare (int ch) const { return samples > 0 ? kEnergy[ch] : 0; }
+};
+
+class FrameAnalyzer
+{
+public:
+    void prepare (double rate, int numChannels)
+    {
+        fs = rate;
+        channels = std::clamp (numChannels, 1, 2);
+        frameLength = (int64_t) std::llround (0.1 * fs);
+        for (int c = 0; c < 2; ++c) { kWeighting (fs, kShelf[c], kHigh[c]); truePeak[c].prepare(); }
+        for (int b = 0; b < numBands; ++b)
+            bands[b] = bandPass (bandCentre[b], bandCentre[b] / bandWidth[b], fs);
+        haveFrame = false;
+        expected = INT64_MIN;
+    }
+
+    int64_t getFrameLength() const { return frameLength; }
+
+    // Feeds samples that start at host sample `start`. Finished frames are appended to out.
+    // A jump in host position closes the current frame early.
+    void feed (int64_t start, const float* const* data, int n, std::vector<Frame>& out)
+    {
+        if (start != expected && haveFrame)
+            close (out);
+        for (int i = 0; i < n; ++i)
+        {
+            const int64_t pos = start + i;
+            const int64_t index = floorDiv (pos, frameLength);
+            if (haveFrame && index != current.index)
+                close (out);
+            if (! haveFrame)
+            {
+                current = Frame {};
+                current.index = index;
+                current.channels = channels;
+                haveFrame = true;
+            }
+            const double l = data[0][i];
+            const double r = channels > 1 ? data[1][i] : l;
+            const double kl = kHigh[0].process (kShelf[0].process (l));
+            current.kEnergy[0] += kl * kl;
+            current.peak = std::max (current.peak, std::fabs (l));
+            current.truePeak = std::max (current.truePeak, truePeak[0].push (l));
+            if (channels > 1)
+            {
+                const double kr = kHigh[1].process (kShelf[1].process (r));
+                current.kEnergy[1] += kr * kr;
+                current.peak = std::max (current.peak, std::fabs (r));
+                current.truePeak = std::max (current.truePeak, truePeak[1].push (r));
+            }
+            const double mono = channels > 1 ? 0.5 * (l + r) : l;
+            for (int b = 0; b < numBands; ++b)
+            {
+                const double y = bands[b].process (mono);
+                current.band[b] += y * y;
+            }
+            current.sumL2 += l * l; current.sumR2 += r * r; current.sumLR += l * r;
+            ++current.samples;
+        }
+        expected = start + n;
+    }
+
+    void flush (std::vector<Frame>& out) { if (haveFrame) close (out); }
+
+private:
+    static int64_t floorDiv (int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+
+    void close (std::vector<Frame>& out)
+    {
+        if (current.samples > 0)
+        {
+            const double n = current.samples;
+            for (auto& e : current.kEnergy) e /= n;
+            for (auto& e : current.band) e = e / n * 2.0;   // a sine at the band centre reads its own power x2 = amplitude^2
+            out.push_back (current);
+        }
+        haveFrame = false;
+    }
+
+    double fs = 48000;
+    int channels = 2;
+    int64_t frameLength = 4800, expected = INT64_MIN;
+    Biquad kShelf[2], kHigh[2], bands[numBands];
+    TruePeak truePeak[2];
+    Frame current;
+    bool haveFrame = false;
+};
+
+//==============================================================================
+// Loudness from frames (BS.1770-4 / EBU Tech 3341, 3342). Frames must be consecutive.
+inline double blockLoudness (const std::vector<Frame>& f, size_t first, size_t count)
+{
+    double sum[2] = {}; int n = 0;
+    for (size_t i = first; i < first + count && i < f.size(); ++i, ++n)
+        for (int c = 0; c < f[i].channels; ++c) sum[c] += f[i].kEnergy[c];
+    if (n == 0) return -200.0;
+    const int ch = f[first].channels;
+    double z = 0;
+    for (int c = 0; c < ch; ++c) z += sum[c] / n;
+    return z > 0 ? -0.691 + 10.0 * std::log10 (z) : -200.0;
+}
+
+struct LoudnessResult
+{
+    double integrated = -200, range = 0, maxMomentary = -200, maxShortTerm = -200;
+};
+
+inline LoudnessResult loudness (const std::vector<Frame>& f)
+{
+    LoudnessResult r;
+    // Integrated: 400 ms blocks (4 frames) every 100 ms, absolute gate -70, relative gate -10 LU.
+    std::vector<double> blocks;
+    for (size_t i = 0; i + 4 <= f.size(); ++i)
+        blocks.push_back (blockLoudness (f, i, 4));
+    for (double b : blocks) r.maxMomentary = std::max (r.maxMomentary, b);
+    auto gatedMean = [] (const std::vector<double>& ls, double gate)
+    {
+        double sum = 0; int n = 0;
+        for (double l : ls) if (l > gate) { sum += std::pow (10.0, (l + 0.691) / 10.0); ++n; }
+        return n ? -0.691 + 10.0 * std::log10 (sum / n) : -200.0;
+    };
+    const double abs = gatedMean (blocks, -70.0);
+    if (abs > -200.0) r.integrated = gatedMean (blocks, abs - 10.0);
+    // Loudness range: 3 s short-term blocks every 100 ms, gates -70 and -20 LU, 10th to 95th percentile.
+    std::vector<double> st;
+    for (size_t i = 0; i + 30 <= f.size(); ++i)
+        st.push_back (blockLoudness (f, i, 30));
+    for (double s : st) r.maxShortTerm = std::max (r.maxShortTerm, s);
+    const double stAbs = gatedMean (st, -70.0);
+    std::vector<double> kept;
+    for (double s : st) if (s > -70.0 && s > stAbs - 20.0) kept.push_back (s);
+    if (kept.size() >= 2)
+    {
+        std::sort (kept.begin(), kept.end());
+        auto pct = [&] (double p) { return kept[(size_t) std::llround (p * (double) (kept.size() - 1))]; };
+        r.range = pct (0.95) - pct (0.10);
+    }
+    return r;
+}
+
+//==============================================================================
+// Summary of one track (or the mix) over one pass.
+struct TrackSummary
+{
+    std::string id, name;
+    bool main = false;
+    int frames = 0, activeFrames = 0;
+    LoudnessResult loud;
+    double samplePeakDb = -200, truePeakDb = -200, rmsDb = -200, crestDb = 0;
+    double bandDb[numBands] {};      // average power per band over active frames
+    double correlation = 1, sideToMidDb = -200;
+    double sibilanceDb = -200;       // 5 to 9 kHz relative to the whole band sum
+};
+
+// A frame counts as active when its K-weighted level is above -60 LUFS.
+inline bool active (const Frame& f) { return -0.691 + powerDb (f.kEnergy[0] + (f.channels > 1 ? f.kEnergy[1] : 0)) > -60.0; }
+
+inline TrackSummary summarize (const std::string& id, const std::string& name, bool isMain, const std::vector<Frame>& f)
+{
+    TrackSummary s; s.id = id; s.name = name; s.main = isMain; s.frames = (int) f.size();
+    s.loud = loudness (f);
+    double peak = 0, tp = 0, sq = 0, n = 0, l2 = 0, r2 = 0, lr = 0;
+    double band[numBands] {};
+    for (const auto& fr : f)
+    {
+        peak = std::max (peak, fr.peak); tp = std::max (tp, fr.truePeak);
+        sq += (fr.sumL2 + fr.sumR2) / (fr.channels > 1 ? 2.0 : 2.0); n += fr.samples;
+        l2 += fr.sumL2; r2 += fr.sumR2; lr += fr.sumLR;
+        if (active (fr)) { ++s.activeFrames; for (int b = 0; b < numBands; ++b) band[b] += fr.band[b]; }
+    }
+    s.samplePeakDb = 20.0 * std::log10 (std::max (peak, 1e-10));
+    s.truePeakDb = 20.0 * std::log10 (std::max (tp, 1e-10));
+    s.rmsDb = n > 0 ? powerDb (sq / n) : -200;
+    s.crestDb = s.samplePeakDb - s.rmsDb;
+    double total = 0, sib = 0;
+    for (int b = 0; b < numBands; ++b)
+    {
+        const double p = s.activeFrames ? band[b] / s.activeFrames : 0;
+        s.bandDb[b] = powerDb (p);
+        total += p;
+        if (bandCentre[b] >= 5000 && bandCentre[b] <= 9000) sib += p;
+    }
+    s.sibilanceDb = total > 0 && sib > 0 ? powerDb (sib / total) : -200;
+    if (l2 > 0 && r2 > 0)
+    {
+        s.correlation = lr / std::sqrt (l2 * r2);
+        const double mid = (l2 + r2 + 2 * lr) / 4, side = (l2 + r2 - 2 * lr) / 4;
+        s.sideToMidDb = mid > 0 ? powerDb (side) - powerDb (mid) : 0;
+    }
+    return s;
+}
+
+//==============================================================================
+// Masking between tracks. Track A is masked by track B in a band when, in frames where A is
+// active in that band, B's energy there (spread one band to each side, 10 dB down) is at least
+// as strong as A's. Each conflict says who hides whom, where, how often and by how much.
+struct TrackFrames
+{
+    std::string id, name;
+    bool main = false;
+    std::vector<Frame> frames;   // sorted by index
+};
+
+struct Conflict
+{
+    std::string target, masker;          // names
+    std::string targetId, maskerId;
+    int firstBand = 0, lastBand = 0;     // inclusive critical-band range
+    double lowHz = 0, highHz = 0;
+    double share = 0;                    // fraction of the target's active frames in these bands that are masked
+    double excessDb = 0;                 // average amount the masker is above the target where masked
+    int64_t firstFrame = 0, lastFrame = 0;
+    double score = 0;
+};
+
+inline std::vector<Conflict> findConflicts (const std::vector<TrackFrames>& tracks, size_t maxResults = 20)
+{
+    std::vector<Conflict> out;
+    const size_t n = tracks.size();
+    for (size_t a = 0; a < n; ++a)
+    {
+        if (tracks[a].main) continue;
+        for (size_t b = 0; b < n; ++b)
+        {
+            if (a == b || tracks[b].main) continue;
+            const auto& A = tracks[a].frames;
+            const auto& B = tracks[b].frames;
+            // Per band: active frames of A, masked frames, total excess, frame span.
+            int activeCount[numBands] = {}, maskedCount[numBands] = {};
+            double excess[numBands] = {};
+            int64_t first[numBands], last[numBands];
+            std::fill (first, first + numBands, INT64_MAX); std::fill (last, last + numBands, INT64_MIN);
+            size_t j = 0;
+            for (const auto& fa : A)
+            {
+                while (j < B.size() && B[j].index < fa.index) ++j;
+                if (j >= B.size() || B[j].index != fa.index || ! active (fa)) continue;
+                const auto& fb = B[j];
+                double aMax = 0;
+                for (double e : fa.band) aMax = std::max (aMax, e);
+                for (int k = 0; k < numBands; ++k)
+                {
+                    if (fa.band[k] < aMax * 0.0316 || fa.band[k] < 1e-8) continue;   // A is weak here (15 dB below its strongest band)
+                    ++activeCount[k];
+                    double m = fb.band[k];
+                    if (k > 0) m = std::max (m, fb.band[k - 1] * 0.1);
+                    if (k + 1 < numBands) m = std::max (m, fb.band[k + 1] * 0.1);
+                    const double d = powerDb (m) - powerDb (fa.band[k]);
+                    if (d >= 0.0)
+                    {
+                        ++maskedCount[k]; excess[k] += d;
+                        first[k] = std::min (first[k], fa.index); last[k] = std::max (last[k], fa.index);
+                    }
+                }
+            }
+            // Group neighbouring bands where A is masked in at least a quarter of its active frames.
+            for (int k = 0; k < numBands;)
+            {
+                auto masked = [&] (int x) { return activeCount[x] >= 5 && maskedCount[x] >= 0.25 * activeCount[x]; };
+                if (! masked (k)) { ++k; continue; }
+                int e = k;
+                while (e + 1 < numBands && masked (e + 1)) ++e;
+                Conflict c;
+                c.target = tracks[a].name; c.masker = tracks[b].name;
+                c.targetId = tracks[a].id; c.maskerId = tracks[b].id;
+                c.firstBand = k; c.lastBand = e;
+                c.lowHz = bandCentre[k] - bandWidth[k] / 2; c.highHz = bandCentre[e] + bandWidth[e] / 2;
+                int act = 0, msk = 0; double ex = 0; int64_t f0 = INT64_MAX, f1 = INT64_MIN;
+                for (int x = k; x <= e; ++x)
+                {
+                    act += activeCount[x]; msk += maskedCount[x]; ex += excess[x];
+                    f0 = std::min (f0, first[x]); f1 = std::max (f1, last[x]);
+                }
+                c.share = act ? (double) msk / act : 0;
+                c.excessDb = msk ? ex / msk : 0;
+                c.firstFrame = f0; c.lastFrame = f1;
+                // Presence (1 to 5 kHz) matters most for intelligibility; weigh it up.
+                const double centre = std::sqrt (c.lowHz * c.highHz);
+                const double weight = (centre >= 1000 && centre <= 5000) ? 1.5 : 1.0;
+                c.score = c.share * (1.0 + c.excessDb / 6.0) * (e - k + 1) * weight;
+                out.push_back (c);
+                k = e + 1;
+            }
+        }
+    }
+    std::sort (out.begin(), out.end(), [] (const Conflict& x, const Conflict& y) { return x.score > y.score; });
+    if (out.size() > maxResults) out.resize (maxResults);
+    return out;
+}
+
+//==============================================================================
+// Each track's share of the mix. Qualia measures a track before its fader, so a fader move is
+// invisible to the track's own instance. The main instance can still see it: the mix's band
+// energy in each frame is close to the sum of each track's band energy times its gain into the
+// mix (fader, pan law, sends), when tracks are not strongly correlated. Solving for those gains
+// (non-negative least squares) estimates every track's gain into the mix, so a later pass shows
+// which track got louder or quieter. Treat it as an estimate: summing stacks and send returns
+// that also carry Qualia make the split between them ambiguous.
+struct Contribution
+{
+    std::string id, name;
+    double gainDb = -200;    // estimated gain into the mix, power-based
+    double shareDb = -200;   // the track's estimated share of the mix's energy
+};
+
+inline std::vector<Contribution> estimateContributions (const std::vector<TrackFrames>& tracks, const TrackFrames& mix,
+                                                        double* fitError = nullptr)
+{
+    std::vector<const TrackFrames*> cols;
+    for (const auto& t : tracks) if (! t.main) cols.push_back (&t);
+    const size_t m = cols.size();
+    std::vector<Contribution> result;
+    if (m == 0 || mix.frames.empty()) return result;
+
+    // Rows: (frame, band) where the mix has energy. Columns: tracks. Each row is scaled by the
+    // mix value so loud and quiet bands count alike (relative error).
+    std::vector<std::vector<double>> A; std::vector<double> y;
+    std::vector<size_t> cursor (m, 0);
+    for (const auto& fm : mix.frames)
+    {
+        if (! active (fm)) continue;
+        std::vector<const Frame*> row (m, nullptr);
+        for (size_t c = 0; c < m; ++c)
+        {
+            auto& fr = cols[c]->frames;
+            while (cursor[c] < fr.size() && fr[cursor[c]].index < fm.index) ++cursor[c];
+            if (cursor[c] < fr.size() && fr[cursor[c]].index == fm.index) row[c] = &fr[cursor[c]];
+        }
+        for (int k = 0; k < numBands; ++k)
+        {
+            if (fm.band[k] < 1e-9) continue;
+            std::vector<double> r (m, 0.0);
+            for (size_t c = 0; c < m; ++c) if (row[c]) r[c] = row[c]->band[k] / fm.band[k];
+            A.push_back (std::move (r)); y.push_back (1.0);
+        }
+    }
+    // Non-negative least squares by projected coordinate descent.
+    std::vector<double> g (m, 1.0);
+    std::vector<double> colNorm (m, 0.0);
+    for (const auto& r : A) for (size_t c = 0; c < m; ++c) colNorm[c] += r[c] * r[c];
+    std::vector<double> resid (A.size());
+    for (size_t i = 0; i < A.size(); ++i) { double s = 0; for (size_t c = 0; c < m; ++c) s += A[i][c] * g[c]; resid[i] = s - y[i]; }
+    for (int iter = 0; iter < 200; ++iter)
+    {
+        double change = 0;
+        for (size_t c = 0; c < m; ++c)
+        {
+            if (colNorm[c] <= 0) { g[c] = 0; continue; }
+            double grad = 0;
+            for (size_t i = 0; i < A.size(); ++i) grad += A[i][c] * resid[i];
+            const double next = std::max (0.0, g[c] - grad / colNorm[c]);
+            const double d = next - g[c];
+            if (d != 0.0)
+            {
+                for (size_t i = 0; i < A.size(); ++i) resid[i] += A[i][c] * d;
+                g[c] = next; change = std::max (change, std::fabs (d));
+            }
+        }
+        if (change < 1e-7) break;
+    }
+    if (fitError)
+    {
+        double e = 0; for (double r : resid) e += r * r;
+        *fitError = A.empty() ? 0 : std::sqrt (e / (double) A.size());
+    }
+    // Shares: each track's gained energy over the whole pass relative to the mix's.
+    double mixEnergy = 0;
+    for (const auto& fm : mix.frames) for (double e : fm.band) mixEnergy += e;
+    for (size_t c = 0; c < m; ++c)
+    {
+        double e = 0;
+        for (const auto& fr : cols[c]->frames) for (double v : fr.band) e += v;
+        Contribution k; k.id = cols[c]->id; k.name = cols[c]->name;
+        k.gainDb = powerDb (g[c]);
+        k.shareDb = mixEnergy > 0 ? powerDb (g[c] * e / mixEnergy) : -200;
+        result.push_back (k);
+    }
+    return result;
+}
+
+//==============================================================================
+// What changed between two passes over the same Cycle area.
+struct Change
+{
+    std::string id, name, what;
+    double deltaDb = 0;
+};
+
+inline std::vector<Change> comparePasses (const std::vector<TrackSummary>& before, const std::vector<TrackSummary>& after,
+                                          const std::vector<Contribution>& contribBefore, const std::vector<Contribution>& contribAfter,
+                                          double thresholdDb = 1.0)
+{
+    std::vector<Change> out;
+    for (const auto& a : after)
+        for (const auto& b : before)
+            if (a.id == b.id && a.loud.integrated > -70 && b.loud.integrated > -70)
+            {
+                const double d = a.loud.integrated - b.loud.integrated;
+                if (std::fabs (d) >= thresholdDb)
+                    out.push_back ({ a.id, a.name, a.main ? "mix loudness" : "track loudness (before its fader)", d });
+            }
+    for (const auto& a : contribAfter)
+        for (const auto& b : contribBefore)
+            if (a.id == b.id && a.gainDb > -60 && b.gainDb > -60)
+            {
+                const double d = a.gainDb - b.gainDb;
+                if (std::fabs (d) >= thresholdDb)
+                    out.push_back ({ a.id, a.name, "level in the mix (estimated, includes the fader)", d });
+            }
+    std::sort (out.begin(), out.end(), [] (const Change& x, const Change& y) { return std::fabs (x.deltaDb) > std::fabs (y.deltaDb); });
+    return out;
+}
+
+} // namespace qualia::analysis
